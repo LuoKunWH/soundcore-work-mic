@@ -24,6 +24,10 @@ from soundcore_diag.tray_model import (
     TONES,
     Notice,
     delete_prompt,
+    preview_hint,
+    preview_pace,
+    preview_status,
+    recording_hit,
     shade,
     state_view,
     total_label,
@@ -1016,16 +1020,20 @@ class RecordingsModel:
     # Why nothing can be done right now (bridge running), or "".
     blocked: str = ""
     status: str = ""
+    # PreviewSnapshot while a preview is running, otherwise None.
+    preview: object | None = None
 
 
 class RecordingsView:
     """Layout and drawing of the cleanup window, in pixels of one DPI."""
 
     WIDTH = 360
-    HEIGHT = 452
+    HEIGHT = 508
     PAD = 14
     ROW = 34
     BUTTON = 28
+    PREVIEW_IDLE = 48
+    PREVIEW_ACTIVE = 88
     TOOLS = (("select_all", "全选"), ("select_mic", "选麦克风录的"))
 
     def __init__(self, dpi: int, dark: bool) -> None:
@@ -1035,7 +1043,9 @@ class RecordingsView:
         self.width = self.s(self.WIDTH)
         self.height = self.s(self.HEIGHT)
         self.items: list[tuple[str, tuple[int, int, int, int], bool]] = []
+        self.plays: list[tuple[int, tuple[int, int, int, int], bool]] = []
         self.list_box = (0, 0, 0, 0)
+        self.preview_box = (0, 0, 0, 0)
         self.visible = 1
 
     def s(self, px: float) -> int:
@@ -1044,30 +1054,58 @@ class RecordingsView:
     def close(self) -> None:
         self.fonts.close()
 
-    def layout(self, model: RecordingsModel, checked: set[int]) -> None:
+    def layout(self, model: RecordingsModel, checked: set[int], scroll: int = 0) -> None:
         s = self.s
         pad = s(self.PAD)
         right = self.width - pad
         button = s(self.BUTTON)
-        idle = not model.busy and not model.blocked
+        preview = model.preview if model.preview is not None and model.preview.active else None
+        idle = not model.busy and not model.blocked and preview is None
         items = [("refresh", (right - s(64), pad, right, pad + button), idle)]
         bottom = self.height - pad
         clean_all = (pad, bottom - button, right, bottom)
         tools_top = clean_all[1] - s(8) - button
+        band_h = s(self.PREVIEW_ACTIVE if preview is not None else self.PREVIEW_IDLE)
+        band_bottom = tools_top - s(8)
+        band_top = band_bottom - band_h
+        self.preview_box = (pad, band_top, right, band_bottom)
         selectable = [row for row in model.rows if not row.open]
         has_mic = any(row.mic for row in selectable)
         left = pad
-        for name, label in self.TOOLS:
+        for name, _label in self.TOOLS:
             width = s(44) if name == "select_all" else s(96)
             enabled = idle and bool(selectable) and (name != "select_mic" or has_mic)
             items.append((name, (left, tools_top, left + width, tools_top + button), enabled))
             left += width + s(6)
         items.append(("delete", (right - s(104), tools_top, right, tools_top + button), idle and bool(checked)))
         items.append(("delete_all", clean_all, idle and bool(selectable)))
+        if preview is not None:
+            bw = s(64)
+            bh = s(26)
+            by = band_top + s(58)
+            items.append(("pause", (pad, by, pad + bw, by + bh), True))
+            items.append(("stop_preview", (pad + bw + s(8), by, pad + bw * 2 + s(8), by + bh), True))
         self.items = items
         top = pad + button + s(30)
-        self.list_box = (pad, top, right, tools_top - s(10))
+        self.list_box = (pad, top, right, band_top - s(8))
         self.visible = max(1, (self.list_box[3] - self.list_box[1] - s(4)) // s(self.ROW))
+        self.plays = []
+        if preview is not None:
+            return
+        row_h = s(self.ROW)
+        y0 = self.list_box[1] + s(2)
+        for offset, row in enumerate(model.rows[scroll : scroll + self.visible]):
+            if row.open:
+                continue
+            y = y0 + offset * row_h
+            play_w = s(40)
+            play_h = s(22)
+            play_right = right - s(12)
+            if row.mic:
+                play_right -= s(46) + s(6)
+            box = (play_right - play_w, y + (row_h - play_h) / 2.0, play_right, y + (row_h + play_h) / 2.0)
+            enabled = idle and not row.open
+            self.plays.append((scroll + offset, box, enabled))
 
     def item_at(self, x: int, y: int) -> int:
         for index, (_name, (left, top, right, bottom), _enabled) in enumerate(self.items):
@@ -1081,21 +1119,42 @@ class RecordingsView:
             return -1
         return scroll + (y - top - self.s(2)) // self.s(self.ROW)
 
-    def label(self, name: str, checked: set[int]) -> str:
+    def hit_row(self, x: int, y: int, scroll: int) -> tuple[str, int]:
+        index = self.row_at(x, y, scroll)
+        if index < 0:
+            return "none", -1
+        play_box = None
+        for play_index, box, _enabled in self.plays:
+            if play_index == index:
+                play_box = (box[0], box[2])
+                break
+        left, _top, right, _bottom = self.list_box
+        zone = recording_hit(x, left, right, left + self.s(36), play_box)
+        if zone == "outside":
+            return "none", -1
+        return zone, index
+
+    def label(self, name: str, checked: set[int], paused: bool = False) -> str:
         if name == "refresh":
             return "刷新"
         if name == "delete":
             return f"删除所选（{len(checked)}）" if checked else "删除所选"
         if name == "delete_all":
             return "一键清理全部录音"
+        if name == "pause":
+            return "继续" if paused else "暂停"
+        if name == "stop_preview":
+            return "停止"
         return dict(self.TOOLS)[name]
 
     def paint(self, hdc, model: RecordingsModel, checked: set[int], scroll: int, hover: int, pressed: int, hover_row: int) -> None:
-        self.layout(model, checked)
+        self.layout(model, checked, scroll)
         s = self.s
         t = self.theme
         pad = s(self.PAD)
         line = w.DT_SINGLELINE | w.DT_VCENTER | w.DT_END_ELLIPSIS
+        preview = model.preview if model.preview is not None and model.preview.active else None
+        paused = bool(preview and (preview.paused or preview.phase == "paused"))
         fill_background(hdc, self.width, self.height, t.bg)
         canvas = Canvas(hdc)
         left, top, right, bottom = self.list_box
@@ -1107,8 +1166,11 @@ class RecordingsView:
         box_size = s(16)
         for offset, row in enumerate(shown):
             y = y0 + offset * row_h
-            if scroll + offset == hover_row and not row.open and not model.busy and not model.blocked:
+            playing = preview is not None and row.file_id == preview.file_id
+            if playing or (scroll + offset == hover_row and not row.open and not model.busy and not model.blocked and preview is None):
                 canvas.round_rect(left + s(3), y, right - left - s(6), row_h, s(4), fill=t.hover)
+            if playing:
+                canvas.round_rect(left + s(5), y + s(8), s(3), row_h - s(16), s(1.5), fill=t.accent)
             bx, by = left + s(12), y + (row_h - box_size) / 2.0
             if row.open:
                 canvas.round_rect(bx, by, box_size, box_size, s(3), fill=t.track)
@@ -1122,16 +1184,42 @@ class RecordingsView:
                 tag_x = right - s(12) - tag_w
                 tone = TONES["run"] if row.mic else TONES["connect"]
                 canvas.round_rect(tag_x, y + (row_h - s(18)) / 2.0, tag_w, s(18), s(9), fill=tone)
+        play_boxes = {index: (box, enabled) for index, box, enabled in self.plays}
+        for offset, row in enumerate(shown):
+            found = play_boxes.get(scroll + offset)
+            if found is None:
+                continue
+            box, enabled = found
+            canvas.round_rect(
+                box[0], box[1], box[2] - box[0], box[3] - box[1], s(4),
+                fill=t.button if enabled else t.track,
+                stroke=t.button_border if enabled else None,
+                stroke_width=max(1, s(1)),
+            )
         if len(rows) > self.visible:
             track_h = bottom - top - s(8)
             thumb_h = max(s(20), track_h * self.visible // len(rows))
             span = max(1, len(rows) - self.visible)
             thumb_y = top + s(4) + (track_h - thumb_h) * scroll // span
             canvas.round_rect(right - s(6), thumb_y, s(3), thumb_h, s(1.5), fill=t.text3)
+        if preview is not None:
+            bx0, by0, bx1, _by1 = self.preview_box
+            bar_y = by0 + s(8)
+            bar_h = s(6)
+            canvas.round_rect(bx0, bar_y, bx1 - bx0, bar_h, bar_h / 2.0, fill=t.track)
+            fill_w = int((bx1 - bx0) * max(0.0, min(1.0, preview.transfer)))
+            if fill_w > 0:
+                canvas.round_rect(bx0, bar_y, max(bar_h, fill_w), bar_h, bar_h / 2.0, fill=t.accent)
+            if preview.duration_ms > 0:
+                mark = (bx1 - bx0) * max(0.0, min(1.0, preview.played_ms / preview.duration_ms))
+                canvas.round_rect(bx0 + mark, bar_y - s(1), s(2), bar_h + s(2), s(1), fill=t.text)
         for index, (name, (bl, bt, br, bb), enabled) in enumerate(self.items):
             active = enabled and hover == index
             down = active and pressed == index
-            if name in ("delete", "delete_all") and enabled:
+            if name == "pause" and enabled:
+                fill = shade(t.accent, 0.86) if down else shade(t.accent, 0.93) if active else t.accent
+                canvas.round_rect(bl, bt, br - bl, bb - bt, s(5), fill=fill)
+            elif name in ("delete", "delete_all") and enabled:
                 base = TONES["error"] if name == "delete_all" else t.accent
                 fill = shade(base, 0.86) if down else shade(base, 0.93) if active else base
                 canvas.round_rect(bl, bt, br - bl, bb - bt, s(5), fill=fill)
@@ -1148,8 +1236,7 @@ class RecordingsView:
         elif model.busy or not model.listed:
             summary, color = model.status or "正在读取…", t.text2
         else:
-            summary = model.status or total_label(rows)
-            color = t.text2
+            summary, color = total_label(rows), t.text2
         summary_top = pad + s(self.BUTTON) + s(4)
         draw_text(hdc, self.fonts.get(12), summary, (pad, summary_top, self.width - pad, summary_top + s(20)), color, line)
 
@@ -1160,21 +1247,61 @@ class RecordingsView:
             y = y0 + offset * row_h
             text_left = left + s(38)
             color = t.text3 if row.open else t.text
-            draw_text(hdc, self.fonts.get(13), row.when, (text_left, y, text_left + s(130), y + row_h), color, line)
-            draw_text(hdc, self.fonts.get(12), row.length, (text_left + s(130), y, text_left + s(200), y + row_h), t.text2, line)
+            length_right = text_left + s(188)
+            found = play_boxes.get(scroll + offset)
+            if found is not None:
+                length_right = min(length_right, int(found[0][0]) - s(6))
+            draw_text(hdc, self.fonts.get(13), row.when, (text_left, y, text_left + s(112), y + row_h), color, line)
+            draw_text(hdc, self.fonts.get(12), row.length, (text_left + s(112), y, length_right, y + row_h), t.text2, line)
+            if found is not None:
+                box, enabled = found
+                draw_text(
+                    hdc, self.fonts.get(11), "播放", box,
+                    t.text if enabled else t.text3, line | w.DT_CENTER,
+                )
             if row.mic or row.open:
                 tag_w = s(46) if row.mic else s(50)
                 tag_x = right - s(12) - tag_w
                 label = "麦克风" if row.mic else "正在录"
                 draw_text(hdc, self.fonts.get(11), label, (tag_x, y, tag_x + tag_w, y + row_h), 0xFFFFFF, line | w.DT_CENTER)
+        self._paint_preview_text(hdc, model, preview, paused, line)
         for name, box, enabled in self.items:
             if not enabled:
                 color = t.text3
-            elif name in ("delete", "delete_all"):
+            elif name in ("delete_all", "pause"):
                 color = 0xFFFFFF if name == "delete_all" else t.on_accent
+            elif name == "delete":
+                color = t.on_accent
             else:
                 color = t.text
-            draw_text(hdc, self.fonts.get(12 if name != "delete_all" else 13), self.label(name, checked), box, color, line | w.DT_CENTER)
+            draw_text(
+                hdc,
+                self.fonts.get(12 if name != "delete_all" else 13),
+                self.label(name, checked, paused),
+                box,
+                color,
+                line | w.DT_CENTER,
+            )
+
+    def _paint_preview_text(self, hdc, model: RecordingsModel, preview, paused: bool, line: int) -> None:
+        s = self.s
+        t = self.theme
+        left, top, right, bottom = self.preview_box
+        if preview is not None:
+            status_top = top + s(16)
+            draw_text(
+                hdc, self.fonts.get(12), preview_status(preview),
+                (left, status_top, right, status_top + s(18)), t.text, line,
+            )
+            pace_top = status_top + s(18)
+            draw_text(
+                hdc, self.fonts.get(11), preview_pace(),
+                (left, pace_top, right, pace_top + s(16)), t.text3, line,
+            )
+            return
+        note = model.status or preview_hint()
+        color = t.text2 if model.status else t.text3
+        draw_text(hdc, self.fonts.get(12), note, (left, top + s(4), right, bottom - s(4)), color, w.DT_WORDBREAK | w.DT_END_ELLIPSIS)
 
 
 _RECORDINGS: dict[int, "RecordingsWindow"] = {}
@@ -1182,9 +1309,9 @@ _RECORDINGS_PROC = _route(_RECORDINGS)
 
 
 class RecordingsWindow:
-    """A normal window that lists the recordings on the bean and deletes the
-    chosen ones. The owner runs the Bluetooth work; this only draws its state
-    and asks before anything is deleted."""
+    """Lists the recordings on the bean, deletes the chosen ones, and previews
+    one completed file. The owner runs the Bluetooth work; this only draws
+    its state and asks before anything is deleted."""
 
     CLASS_NAME = "KunSoundcoreWorkMicRecordings"
     STYLE = w.WS_CAPTION | w.WS_SYSMENU | w.WS_MINIMIZEBOX
@@ -1199,6 +1326,8 @@ class RecordingsWindow:
         self.hover = -1
         self.pressed = -1
         self.hover_row = -1
+        self.down_zone = "none"
+        self.down_index = -1
         self.tracking_leave = False
 
     def show(self) -> None:
@@ -1241,12 +1370,16 @@ class RecordingsWindow:
         if not self.is_shown or self.view is None:
             return
         model = self.owner.recordings_model()
+        self.view.layout(model, self.checked, self.scroll)
         selectable = {row.file_id for row in model.rows if not row.open}
         self.checked &= selectable
-        self.scroll = max(0, min(self.scroll, len(model.rows) - self.view.visible))
+        self.scroll = max(0, min(self.scroll, max(0, len(model.rows) - self.view.visible)))
         w.user32.InvalidateRect(self.hwnd, None, False)
 
     def close(self) -> None:
+        cancel = getattr(self.owner, "preview_cancel", None)
+        if cancel is not None:
+            cancel()
         hwnd = self.hwnd
         if hwnd and w.user32.IsWindow(hwnd):
             w.user32.DestroyWindow(hwnd)
@@ -1279,7 +1412,21 @@ class RecordingsWindow:
             if rows and self._confirm(delete_prompt(rows, everything=True)):
                 self.owner.recordings_delete([row.file_id for row in rows])
                 self.checked.clear()
+        elif name == "pause":
+            self.owner.preview_toggle()
+        elif name == "stop_preview":
+            self.owner.preview_cancel()
         w.user32.InvalidateRect(self.hwnd, None, False)
+
+    def _play_row(self, index: int) -> None:
+        model = self.owner.recordings_model()
+        previewing = model.preview is not None and model.preview.active
+        if model.busy or model.blocked or previewing or not (0 <= index < len(model.rows)):
+            return
+        row = model.rows[index]
+        if row.open:
+            return
+        self.owner.recordings_preview(row.file_id, row.duration_ms)
 
     def _toggle_row(self, index: int) -> None:
         model = self.owner.recordings_model()
@@ -1331,24 +1478,37 @@ class RecordingsWindow:
         if msg == w.WM_MOUSELEAVE:
             self.tracking_leave = False
             self.hover = self.pressed = self.hover_row = -1
+            self.down_zone, self.down_index = "none", -1
             w.user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == w.WM_LBUTTONDOWN:
             x, y = _mouse_xy(lparam)
+            model = self.owner.recordings_model()
+            self.view.layout(model, self.checked, self.scroll)
             self.pressed = self.view.item_at(x, y)
-            if self.pressed < 0:
-                self._toggle_row(self.view.row_at(x, y, self.scroll))
+            zone, index = self.view.hit_row(x, y, self.scroll)
+            self.down_zone, self.down_index = zone, index
+            if self.pressed < 0 and zone == "checkbox":
+                self._toggle_row(index)
             w.user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == w.WM_LBUTTONUP:
-            index = self.view.item_at(*_mouse_xy(lparam))
+            x, y = _mouse_xy(lparam)
+            model = self.owner.recordings_model()
+            self.view.layout(model, self.checked, self.scroll)
+            index = self.view.item_at(x, y)
+            zone, row = self.view.hit_row(x, y, self.scroll)
             was_pressed = self.pressed
+            down_zone, down_index = self.down_zone, self.down_index
             self.pressed = -1
+            self.down_zone, self.down_index = "none", -1
             w.user32.InvalidateRect(hwnd, None, False)
             if index >= 0 and index == was_pressed:
                 name, _box, enabled = self.view.items[index]
                 if enabled:
                     self._activate(name)
+            elif down_zone in ("play", "body") and zone == down_zone and row == down_index:
+                self._play_row(row)
             return 0
         if msg == w.WM_MOUSEWHEEL:
             delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value

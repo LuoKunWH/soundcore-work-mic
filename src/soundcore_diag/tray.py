@@ -8,6 +8,9 @@ microphone when the bridge ends, and when the user picks 「录音豆」 or
 The recordings the bean made while it served as a microphone are deleted
 from the bean after each one ends (if 「停后删录音」 is on), and the cleanup
 window lists and deletes recordings on request, after a confirmation.
+From that window the user can also preview one completed recording. Preview
+plays on the current speakers, does not save the audio, and does not mark
+the file for deletion or switch the microphone.
 It never prints Bluetooth addresses in the user-facing notifications.
 """
 
@@ -31,6 +34,7 @@ WM_TRAY = WM_APP + 1
 WM_STATUS = WM_APP + 2
 WM_DONE = WM_APP + 3
 WM_RECORDINGS = WM_APP + 4
+WM_PREVIEW = WM_APP + 5
 TRAY_CLICK_GUARD_SEC = 0.4
 ID_START = 1001
 ID_STOP = 1002
@@ -81,6 +85,9 @@ class TrayApp:
         self.rec_result = None
         self.rec_asked = 0
         self._rec_done = None
+        self.preview_worker: threading.Thread | None = None
+        self._preview_ctrl = None
+        self._preview_outcome = None
         self.wndproc = tray_win32.WNDPROCTYPE(self._wndproc)
 
     @staticmethod
@@ -314,9 +321,20 @@ class TrayApp:
             rows = tuple(model.recording_rows(result.recordings, result.open_id, self.store.pending()))
         blocked = ""
         if self.state != "idle":
-            blocked = "正在桥接。先在面板里点「停止桥接」，再来整理录音。"
+            blocked = "正在桥接。先在面板里点「停止桥接」，再来整理或试听。"
+        preview = None
+        ctrl = self._preview_ctrl
+        if ctrl is not None:
+            snap = ctrl.snapshot()
+            if snap.active:
+                preview = snap
         return self.ui.RecordingsModel(
-            rows, result is not None and result.listed, self.rec_busy, blocked, self.rec_status
+            rows,
+            result is not None and result.listed,
+            self.rec_busy,
+            blocked,
+            self.rec_status,
+            preview,
         )
 
     def _open_recordings(self) -> None:
@@ -334,8 +352,86 @@ class TrayApp:
     def recordings_delete(self, file_ids: list[int]) -> None:
         self._recordings_job(file_ids)
 
+    def _preview_alive(self) -> bool:
+        worker = self.preview_worker
+        return worker is not None and worker.is_alive()
+
+    def _poke_preview(self) -> None:
+        hwnd = self.hwnd
+        if hwnd:
+            self.w.user32.PostMessageW(hwnd, WM_PREVIEW, 0, 0)
+
+    def recordings_preview(self, file_id: int, duration_ms: int) -> None:
+        from soundcore_diag.preview import PreviewControl, preview_allowed, preview_log_line
+
+        open_row = bool(self.rec_result is not None and file_id == self.rec_result.open_id)
+        if not preview_allowed(
+            bridging=self.state != "idle",
+            listing=self.rec_busy,
+            previewing=self._preview_alive(),
+            open_row=open_row,
+        ):
+            return
+        if isinstance(file_id, bool) or not isinstance(file_id, int) or file_id <= 0:
+            return
+        self._preview_ctrl = PreviewControl(int(file_id), int(duration_ms), on_change=self._poke_preview)
+        self._preview_outcome = None
+        self.rec_status = ""
+        self._log(preview_log_line("start", duration_ms=int(duration_ms)))
+        self._refresh_recordings()
+
+        def work() -> None:
+            from soundcore_diag.live import run_preview
+
+            outcome = None
+            try:
+                outcome = asyncio.run(run_preview(file_id, self._preview_ctrl, on_log=self._log))
+            except Exception:
+                self._log("preview exception\n" + traceback.format_exc())
+            self._preview_outcome = outcome
+            hwnd = self.hwnd
+            if hwnd:
+                self.w.user32.PostMessageW(hwnd, WM_PREVIEW, 1, 0)
+
+        self.preview_worker = threading.Thread(target=work, name="soundcore-preview", daemon=True)
+        self.preview_worker.start()
+
+    def preview_toggle(self) -> None:
+        ctrl = self._preview_ctrl
+        if ctrl is not None and ctrl.snapshot().active:
+            ctrl.toggle_pause()
+            self._refresh_recordings()
+
+    def preview_cancel(self) -> None:
+        ctrl = self._preview_ctrl
+        if ctrl is not None:
+            ctrl.cancel()
+            self._refresh_recordings()
+
+    def _preview_finished(self) -> None:
+        from soundcore_diag.preview import preview_log_line
+
+        outcome = self._preview_outcome
+        self._preview_outcome = None
+        ctrl = self._preview_ctrl
+        if ctrl is not None:
+            ctrl.deactivate()
+        self._preview_ctrl = None
+        reason = "link_error"
+        slices = 0
+        frames = 0
+        detail = ""
+        if outcome is not None:
+            reason = outcome.reason
+            slices = outcome.slices
+            frames = outcome.frames
+            detail = outcome.detail
+        self._log(preview_log_line("done", reason=reason, slices=slices, frames=frames))
+        self.rec_status = model.preview_outcome_text(reason, detail)
+        self._refresh_recordings()
+
     def _recordings_job(self, file_ids: list[int]) -> None:
-        if self.rec_busy or self.state != "idle":
+        if self.rec_busy or self.state != "idle" or self._preview_alive():
             return
         self.rec_busy = True
         self.rec_asked = len(file_ids)
@@ -390,6 +486,11 @@ class TrayApp:
             window.refresh()
 
     def _start(self) -> None:
+        if self._preview_alive():
+            self._show_toast(
+                model.Notice("connect", "正在试听录音", "点窗口里的「停止」，或等它播完，再开始桥接。", toast=True)
+            )
+            return
         if self.rec_busy:
             self._show_toast(model.Notice("connect", "正在整理录音", "等这一步做完再开始桥接。", toast=True))
             return
@@ -532,6 +633,12 @@ class TrayApp:
             else:
                 self._refresh_recordings()
             return 0
+        elif msg == WM_PREVIEW:
+            if wparam == 1:
+                self._preview_finished()
+            else:
+                self._refresh_recordings()
+            return 0
         elif msg == w.WM_DESTROY:
             if self.nid is not None:
                 w.shell32.Shell_NotifyIconW(w.NIM_DELETE, ctypes.byref(self.nid))
@@ -548,6 +655,10 @@ class TrayApp:
             if worker is not None:
                 worker.join(8)
             self._switch_mic("system", manual=False)
+        if self._preview_ctrl is not None:
+            self._preview_ctrl.cancel()
+        if self.preview_worker is not None:
+            self.preview_worker.join(8)
         if self.rec_window is not None:
             self.rec_window.close()
             self.rec_window = None
