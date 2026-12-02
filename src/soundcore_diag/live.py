@@ -7,7 +7,9 @@ Cleanup sends 1A/11 only after that request, then disconnects. The tray bridge
 keeps the connection when the device ends a transfer, and asks again only
 after the next 1A/06. With cleanup hooks it lists and deletes the recordings
 it streamed; run_recordings() connects only to list or delete recordings for
-the cleanup window. It never sends recording start, pause, or stop.
+the cleanup window. run_preview() pulls one completed file (1A/07 flag 0)
+and plays it on the current default speakers. It never sends recording
+start, pause, or stop, and it does not change default devices.
 """
 
 from __future__ import annotations
@@ -607,3 +609,115 @@ async def run_cable_session(stop=None, on_status=None, cleanup=None, on_log=None
             except Exception:
                 pass
         decoder.close()
+
+
+async def run_preview(file_id: int, control, stop=None, on_log=None):
+    """Connect, pull one completed recording, and play it on the speakers.
+
+    Playback uses the current default output device. This does not write to
+    CABLE Input, does not change default devices, and does not mark the file
+    for deletion. The detail never includes a file id, key, or address.
+    """
+    from soundcore_diag.preview import PreviewPlaybackError, open_preview_speaker
+    from soundcore_diag.session import preview_recording
+
+    class _Outcome:
+        def __init__(self, reason: str, slices: int = 0, frames: int = 0, detail: str = "") -> None:
+            self.reason = reason
+            self.slices = slices
+            self.frames = frames
+            self.detail = detail
+
+    def should_stop() -> bool:
+        if stop is not None and stop():
+            return True
+        return bool(control.cancelled())
+
+    def emit(message: str) -> None:
+        if on_log is None:
+            return
+        try:
+            on_log(message)
+        except Exception:
+            pass
+
+    decoder = None
+    sink = None
+    link = None
+    try:
+        try:
+            decoder = OpusPcmDecoder()
+        except OpusUnavailable:
+            return _Outcome("playback_error", detail="解码器不可用，没有打开蓝牙。")
+        try:
+            _ensure_windows_mta()
+            control.set_phase("connect")
+            sink = open_preview_speaker(control, log=emit)
+        except PreviewPlaybackError as exc:
+            return _Outcome("playback_error", detail=str(exc))
+
+        def status(message: str) -> None:
+            control.set_detail(message)
+            control.set_phase("connect")
+
+        if should_stop():
+            return _Outcome("cancelled")
+        try:
+            link = await _connect_nearest(status, should_stop)
+        except Exception:
+            return _Outcome(
+                "link_error",
+                detail="连接失败。请把录音豆靠近电脑，断开手机上的连接后再试。",
+            )
+        if link is None:
+            if should_stop():
+                return _Outcome("cancelled")
+            detail = control.snapshot().detail or "没有连上录音豆。"
+            return _Outcome("disconnected", detail=detail)
+        control.set_phase("transfer")
+
+        def on_progress(got: int, expected: int) -> None:
+            control.note_transfer(got, expected)
+
+        result = await preview_recording(
+            link,
+            decoder,
+            int(file_id),
+            sink=sink,
+            stop=should_stop,
+            on_progress=on_progress,
+        )
+        if result.stop_reason in ("done", "short") and not should_stop():
+            control.mark_transfer_done()
+            sink.mark_complete()
+            control.set_phase("play")
+            while not should_stop():
+                if control.paused():
+                    control.set_phase("paused")
+                else:
+                    control.set_phase("play")
+                if sink.drained():
+                    await asyncio.sleep(0.15)
+                    break
+                if sink.stuck():
+                    return _Outcome(
+                        "playback_error",
+                        result.slices,
+                        result.pcm_frames,
+                        "播放中断了。没有修改系统默认设备。",
+                    )
+                await asyncio.sleep(0.15)
+            if should_stop() and not sink.drained():
+                return _Outcome("cancelled", result.slices, result.pcm_frames)
+            return _Outcome(result.stop_reason, result.slices, result.pcm_frames)
+        detail = result.detail
+        if should_stop() and result.stop_reason in ("timeout", "cancelled", "disconnected"):
+            return _Outcome("cancelled", result.slices, result.pcm_frames, detail)
+        return _Outcome(result.stop_reason, result.slices, result.pcm_frames, detail)
+    finally:
+        if sink is not None:
+            sink.close()
+        if link is not None:
+            await link.close()
+        if decoder is not None:
+            decoder.close()

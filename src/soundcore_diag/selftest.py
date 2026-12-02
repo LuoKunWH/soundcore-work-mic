@@ -38,6 +38,7 @@ from soundcore_diag.protocol import (
     list_request,
     parse_device_info,
     parse_recording_page,
+    historical_request,
     realtime_request,
     transfer_stop_request,
 )
@@ -316,8 +317,13 @@ def _check_allowlist() -> None:
     except ProtocolError:
         pass
     try:
-        encode(0x1A, 0x07, b"\x00\x00\x00\x00\x02\x00\x00\x00\x00")
-        raise AssertionError("offline flag was accepted")
+        encode(0x1A, 0x07, b"\x00\x00\x00\x00\x02\x00\x00\x00\x02")
+        raise AssertionError("flag 2 was accepted")
+    except ProtocolError:
+        pass
+    try:
+        encode(0x1A, 0x07, b"\xa6\x00\x00\x00\x02\x00\x00\x00\x00")
+        raise AssertionError("historical offset was accepted")
     except ProtocolError:
         pass
     info = device_info_request()
@@ -326,6 +332,8 @@ def _check_allowlist() -> None:
     assert stop[5:7] == b"\x1a\x11" and stop[9:-1] == b"\x00"
     live = realtime_request(7)
     assert live[9:13] == b"\x00\x00\x00\x00" and live[13:17] == b"\x07\x00\x00\x00" and live[17] == 1
+    offline = historical_request(7)
+    assert offline[9:13] == b"\x00\x00\x00\x00" and offline[13:17] == b"\x07\x00\x00\x00" and offline[17] == 0
     assert ALLOWED_TX == {(0x01, 0x01), (0x2E, 0x01), (0x1A, 0x07), (0x1A, 0x11), (0x1B, 0x0E), (0x1A, 0x10)}
     assert list_request(2)[5:7] == b"\x1b\x0e" and list_request(2)[9:-1] == b"\x02\x00"
     gone = delete_request(0x6AF57626)

@@ -304,3 +304,79 @@ def delete_outcome(asked: int, deleted: int, left: int) -> str:
     if deleted:
         return f"删除了 {deleted} 条，另有 {asked - deleted} 条没删掉，豆里还剩 {left} 条。"
     return f"没有删掉。可能是这台豆的固件不支持删除，豆里还剩 {left} 条。"
+
+
+def recording_hit(x: int, row_left: int, row_right: int, checkbox_right: int, play_box) -> str:
+    """Where a click lands in one recording row: checkbox, play, body, or outside.
+
+    The checkbox still selects for deletion. The rest of the row, and the
+    play button, start a preview.
+    """
+    if x < row_left or x >= row_right:
+        return "outside"
+    if play_box is not None and play_box[0] <= x < play_box[1]:
+        return "play"
+    if x < checkbox_right:
+        return "checkbox"
+    return "body"
+
+
+def preview_hint() -> str:
+    return (
+        "点一行或右边的「播放」试听。蓝牙比较慢，一小时录音大约要十几分钟，短的会快很多。"
+        "从当前扬声器或耳机播放，不存成文件。"
+    )
+
+
+def preview_pace() -> str:
+    return "蓝牙比较慢，一小时大约要十几分钟。短的会快很多。"
+
+
+def preview_status(snap) -> str:
+    """One line of transfer and playback progress. No file id."""
+    if snap.phase == "connect":
+        return snap.detail or "正在连接录音豆…"
+    read = "已读完" if snap.transfer >= 1 else f"已读取 {int(round(snap.transfer * 100))}%"
+    clock = format_length(snap.played_ms)
+    if snap.duration_ms:
+        clock += " / " + format_length(snap.duration_ms)
+    if snap.paused or snap.phase == "paused":
+        return f"已暂停 · {read} · 播放 {clock}"
+    if snap.transfer < 1:
+        return f"正在从豆里读取 · {read} · 播放 {clock}"
+    return f"正在播放 · {clock}"
+
+
+def preview_result_text(reason: str) -> str:
+    texts = {
+        "done": "播放结束。声音没有留在电脑上，豆里的录音还在。",
+        "short": "只收到一部分，已播放收到的声音。豆里的录音还在。",
+        "cancelled": "已取消预览。豆里的录音还在。",
+        "refused": "录音豆拒绝了这次读取。这台固件上还没验证过历史读取。豆里的录音还在。",
+        "file_mismatch": "读到的文件和点的不是同一条，已停止。豆里的录音还在。",
+        "crypto_failure": "解密失败，已停止。豆里的录音还在。",
+        "decode_failure": "解码失败，已停止。豆里的录音还在。",
+        "protocol_error": "报文不符合约定，已停止。豆里的录音还在。",
+        "timeout": "录音豆没有回应，已停止。豆里的录音还在。",
+        "disconnected": "连接断了，已停止。豆里的录音还在。",
+        "link_error": "传输中断，已停止。豆里的录音还在。",
+        "playback_error": "播放失败，已停止。没有改默认设备。豆里的录音还在。",
+        "open_file": "这条正在录音或暂停，不能预览。豆里的录音还在。",
+        "missing": "豆里已经没有这条录音。",
+        "no_audio": "这条录音没有声音。豆里的录音还在。",
+        "overflow": "传输跟不上，已停止。豆里的录音还在。",
+    }
+    return texts.get(reason, "预览停了。豆里的录音还在。")
+
+
+def preview_outcome_text(reason: str, detail: str = "") -> str:
+    """The sentence left in the window after preview ends."""
+    stock = preview_result_text(reason)
+    if reason in ("done", "short", "cancelled", "missing") or not detail.strip():
+        return stock
+    text = detail.strip()
+    if "还在" not in text and "没有这条" not in text:
+        if not text.endswith("。"):
+            text += "。"
+        text += "豆里的录音还在。"
+    return text

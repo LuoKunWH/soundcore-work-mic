@@ -1,8 +1,8 @@
 """One diagnostic session over an already-open notification stream.
 
-Allowed transmit order:
-  01/01, then 2E/01, then at most one 1A/07 for the file id from 1A/06,
-  then one 1A/11 if that 1A/07 was sent.
+Allowed transmit order for the live bridge:
+  01/01, then 2E/01, then at most one 1A/07 for the file id from 1A/06
+  (realtime flag 1), then one 1A/11 if that 1A/07 was sent.
 
 With rearm, a transfer the device ends with 1A/0A (the user paused or
 stopped the recording on the device) is closed with its 1A/11 and the
@@ -16,6 +16,10 @@ left over from an earlier session. It lists the recordings (1B/0E), never
 deletes the file the device still has open, sends one 1A/10 per file, and
 lists again; only a file missing from that second list counts as deleted.
 manage_recordings() uses the same steps for the cleanup window.
+
+preview_recording() is the historical exception. It sends 1A/07 with flag 0
+and offset 0 for one completed file id taken from the list, not from 1A/06.
+It does not use cleanup hooks, so a preview is never marked for deletion.
 
 1A/11 stops the transfer. This session never builds a recording-control frame.
 """
@@ -32,7 +36,9 @@ from soundcore_diag.crypto_session import SessionCrypto
 from soundcore_diag.harness import LinkClosed
 from soundcore_diag.protocol import (
     LIST_PAGE_SIZE,
+    LIVE_TRANSFER_SIZE,
     MAX_LIST_PAGES,
+    SLICE_WIRE_BYTES,
     DeviceInfo,
     Packet,
     ProtocolError,
@@ -42,6 +48,7 @@ from soundcore_diag.protocol import (
     device_info_request,
     drain_packets,
     handshake_request,
+    historical_request,
     list_request,
     parse_active_file_id,
     parse_device_info,
@@ -99,6 +106,19 @@ class RecordingsResult:
     listed: bool = False
     deleted: set[int] = field(default_factory=set)
     commands: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
+class PreviewResult:
+    """Outcome of one historical pull. Counts only: no file id, no audio."""
+
+    stop_reason: str
+    slices: int = 0
+    expected: int = 0
+    pcm_frames: int = 0
+    commands: list[tuple[int, int]] = field(default_factory=list)
+    transfer_stop_sent: bool = False
+    detail: str = ""
 
 
 class CleanupHooks:
@@ -526,8 +546,136 @@ class _Runner:
     async def _stop_transfer(self) -> None:
         if self.transfer_started and not self.link.closed:
             self.transfer_started = False
-            await self._write(transfer_stop_request())
-            self.result.transfer_stop_sent = True
+            try:
+                # 1A/11 is sent at most once. On firmware that keeps sending
+                # after the host loses interest, the following disconnect is
+                # what actually ends the stream, so this write must not hang.
+                await asyncio.wait_for(self._write(transfer_stop_request()), 2.0)
+                self.result.transfer_stop_sent = True
+            except Exception:
+                pass
+
+    def _report(self, on_progress, got: int, expected: int) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(got, expected)
+        except Exception:
+            pass
+
+    async def _preview_stream(
+        self,
+        file_id: int,
+        on_progress,
+        out: PreviewResult,
+        head_timeout: float,
+        stall_timeout: float,
+    ) -> None:
+        """Read one historical transfer. Does not mark the file as streamed."""
+        expected = 0
+        got = 0
+        head_ready = False
+        next_seq: int | None = None
+        head_deadline = time.monotonic() + head_timeout
+        stall_deadline = head_deadline
+        try:
+            while True:
+                if self._user_stop():
+                    out.stop_reason = "cancelled"
+                    return
+                if self._overflow():
+                    out.stop_reason = "overflow"
+                    return
+                packet = await self._next_packet(0.2)
+                now = time.monotonic()
+                if packet is None:
+                    if now >= (stall_deadline if head_ready else head_deadline):
+                        out.stop_reason = "timeout"
+                        return
+                    continue
+                if packet.cmd_type == 0x1A and packet.cmd_id == 0x07:
+                    if head_ready:
+                        out.stop_reason = "protocol_error"
+                        return
+                    if packet.rejected or not packet.success:
+                        out.stop_reason = "refused"
+                        return
+                    head = parse_file_head(packet.payload)
+                    if head is None:
+                        out.stop_reason = "protocol_error"
+                        return
+                    if head.file_id != file_id:
+                        out.stop_reason = "file_mismatch"
+                        return
+                    if head.error_code != 0:
+                        out.stop_reason = "refused"
+                        return
+                    if head.file_size == LIVE_TRANSFER_SIZE:
+                        out.stop_reason = "open_file"
+                        return
+                    if head.file_size <= 0 or head.file_size % SLICE_WIRE_BYTES != 0:
+                        out.stop_reason = "protocol_error"
+                        return
+                    if not self.crypto.install_file_key(
+                        head.encrypted_file_key,
+                        head.session_nonce,
+                        head.nonce,
+                    ):
+                        out.stop_reason = "crypto_failure"
+                        return
+                    expected = head.file_size // SLICE_WIRE_BYTES
+                    head_ready = True
+                    stall_deadline = now + stall_timeout
+                    self._report(on_progress, 0, expected)
+                    continue
+                if packet.cmd_type == 0x1A and packet.cmd_id in (0x08, 0x12):
+                    if not head_ready:
+                        out.stop_reason = "protocol_error"
+                        return
+                    slices = parse_slices(packet.raw)
+                    if not slices:
+                        out.stop_reason = "protocol_error"
+                        return
+                    stall_deadline = now + stall_timeout
+                    for sequence, blob in slices:
+                        if next_seq is None:
+                            next_seq = sequence
+                        elif sequence != next_seq:
+                            out.stop_reason = "protocol_error"
+                            return
+                        next_seq = (sequence + 1) & 0xFFFFFFFF
+                        plain = self.crypto.decrypt_chunk(sequence, blob)
+                        if plain is None:
+                            out.stop_reason = "crypto_failure"
+                            return
+                        pcm = self.decoder.decode_frame(plain)
+                        if not pcm:
+                            out.stop_reason = "decode_failure"
+                            return
+                        self._consume_pcm(pcm)
+                        got += 1
+                        self._report(on_progress, got, expected)
+                        if self._user_stop():
+                            out.stop_reason = "cancelled"
+                            return
+                    if expected and got >= expected:
+                        out.stop_reason = "done"
+                        return
+                    continue
+                if packet.cmd_type == 0x1A and packet.cmd_id == 0x0A:
+                    if not head_ready:
+                        out.stop_reason = "protocol_error"
+                        return
+                    if got <= 0:
+                        out.stop_reason = "no_audio"
+                    elif expected and got < expected:
+                        out.stop_reason = "short"
+                    else:
+                        out.stop_reason = "done"
+                    return
+        finally:
+            out.slices = got
+            out.expected = expected
 
     async def _cleanup(self) -> None:
         self._fill_levels()
@@ -615,5 +763,83 @@ async def manage_recordings(
         out.stop_reason = "link_error"
         return out
     finally:
-        out.commands = list(runner.result.commands)
         await runner._cleanup()
+        out.commands = list(runner.result.commands)
+
+
+async def preview_recording(
+    link,
+    decoder,
+    file_id: int,
+    *,
+    sink=None,
+    stop=None,
+    on_progress=None,
+    command_timeout: float = 8.0,
+    head_timeout: float = 15.0,
+    stall_timeout: float = 20.0,
+) -> PreviewResult:
+    """Pull one completed recording and hand its PCM to sink.
+
+    The file id is the one the user picked from the list. 1A/07 is sent with
+    flag 0 and offset 0 only after a fresh list shows that this file exists
+    and is not the one the device still has open. Cleanup hooks are not
+    used, so the file is not marked for deletion. 1A/11, when the transfer
+    was started, only stops the transfer; the link is then dropped because
+    the device may keep sending after the host stops listening.
+    """
+    runner = _Runner(link, decoder, None, None, command_timeout, sink=sink, stop=stop)
+    out = PreviewResult(stop_reason="protocol_error")
+    try:
+        if isinstance(file_id, bool) or not isinstance(file_id, int) or not 0 < file_id <= 0xFFFFFFFF:
+            return out
+        reason = await runner._greet()
+        if reason:
+            out.stop_reason = reason
+            return out
+        if runner._user_stop():
+            out.stop_reason = "cancelled"
+            return out
+        listing = await runner.list_recordings()
+        if listing is None:
+            out.stop_reason = "timeout"
+            return out
+        recordings, open_id = listing
+        if file_id == open_id and open_id:
+            out.stop_reason = "open_file"
+            return out
+        if file_id not in {item.file_id for item in recordings}:
+            out.stop_reason = "missing"
+            return out
+        if runner._user_stop():
+            out.stop_reason = "cancelled"
+            return out
+        await runner._write(historical_request(file_id))
+        runner.transfer_started = True
+        await runner._preview_stream(file_id, on_progress, out, head_timeout, stall_timeout)
+        return out
+    except _UserStop:
+        out.stop_reason = "cancelled"
+        return out
+    except _CableWriteFailed as exc:
+        out.stop_reason = "playback_error"
+        cause = exc.__cause__
+        if cause is not None:
+            text = str(cause).strip()
+            if text and len(text) < 200 and "\n" not in text:
+                out.detail = text
+        return out
+    except LinkClosed:
+        out.stop_reason = "disconnected"
+        return out
+    except ProtocolError:
+        out.stop_reason = "protocol_error"
+        return out
+    except Exception:
+        out.stop_reason = "link_error"
+        return out
+    finally:
+        await runner._cleanup()
+        out.commands = list(runner.result.commands)
+        out.transfer_stop_sent = runner.result.transfer_stop_sent
+        out.pcm_frames = runner.result.pcm_frames

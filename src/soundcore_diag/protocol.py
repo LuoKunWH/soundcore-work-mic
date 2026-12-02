@@ -2,14 +2,16 @@
 
 The byte layout follows the MIT-licensed notes and implementation in
 tacshi/Soundcore at d296a1c5c0645797ff7cd3b55e93477a99820857
-(Copyright (c) 2026 Rocky Shi). The recording list and delete layouts follow
-imraywang/openbean docs/PROTOCOL.md (Apache-2.0), sections 7 and 12a. This
-module only builds the six transmit commands the program is allowed to send.
+(Copyright (c) 2026 Rocky Shi). The recording list, delete, and historical
+transfer layouts follow imraywang/openbean docs/PROTOCOL.md (Apache-2.0),
+sections 7, 10, and 12a. This module only builds the six transmit commands
+the program is allowed to send.
 
 Transmit:
   01/01  empty payload, device info
   2E/01  65-byte uncompressed P-256 public key
-  1A/07  offset 0, realtime flag 1, file id chosen by the caller
+  1A/07  offset 0, flag 1 (live) or flag 0 (one completed file), file id
+         chosen by the caller
   1A/11  payload 00, stop the transfer (not the physical recording)
   1B/0E  page number, list the recordings on the device (10 per page)
   1A/10  one nonzero file id, delete that recording from the device
@@ -35,6 +37,10 @@ ALLOWED_TX = {
 }
 MAX_LIST_PAGES = 100
 LIST_PAGE_SIZE = 10
+# One audio slice on the wire: sequence, flags, 160 ciphertext bytes, pad.
+SLICE_WIRE_BYTES = 166
+# File-head size used for a recording that is still open.
+LIVE_TRANSFER_SIZE = 0xFFFFFFFF
 
 
 class ProtocolError(Exception):
@@ -58,12 +64,17 @@ def _validate_tx(cmd_type: int, cmd_id: int, payload: bytes) -> None:
             raise ProtocolError("handshake public key must be 65 uncompressed bytes")
         return
     if pair == (0x1A, 0x07):
-        if len(payload) != 9 or payload[8] != 1:
-            raise ProtocolError("realtime transfer requires a 9-byte payload and flag 1")
+        # Flag 1 is the live bridge (file id from 1A/06). Flag 0 is a pull of
+        # one completed recording chosen from the list. Anything else, a
+        # nonzero offset, or a zero file id is rejected. Resume is not
+        # implemented: an offset that is not 0 is how a partial file was
+        # observed to come back out of order.
+        if len(payload) != 9 or payload[8] not in (0, 1):
+            raise ProtocolError("transfer requires a 9-byte payload and flag 0 or 1")
         offset = int.from_bytes(payload[0:4], "little")
         file_id = int.from_bytes(payload[4:8], "little")
         if offset != 0 or file_id == 0:
-            raise ProtocolError("realtime transfer offset must be 0 and file id nonzero")
+            raise ProtocolError("transfer offset must be 0 and file id nonzero")
         return
     if pair == (0x1A, 0x11):
         if payload != b"\x00":
@@ -103,7 +114,18 @@ def handshake_request(public_key: bytes) -> bytes:
 
 
 def realtime_request(file_id: int) -> bytes:
+    """Live transfer: offset 0, flag 1. The file id comes from notification 1A/06."""
     payload = (0).to_bytes(4, "little") + int(file_id).to_bytes(4, "little") + b"\x01"
+    return encode(0x1A, 0x07, payload)
+
+
+def historical_request(file_id: int) -> bytes:
+    """Pull one completed recording: offset 0, flag 0.
+
+    The file id is one the user picked from the recording list, not the id
+    from notification 1A/06. This does not resume a partial transfer.
+    """
+    payload = (0).to_bytes(4, "little") + int(file_id).to_bytes(4, "little") + b"\x00"
     return encode(0x1A, 0x07, payload)
 
 
