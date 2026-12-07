@@ -168,6 +168,14 @@ def interpret(message: str) -> Notice:
         return Notice("idle", "")
 
     # The bridge ended.
+    if text.startswith("连接断了"):
+        return Notice(
+            "idle",
+            "连接断了",
+            "桥接已停止。豆里的录音还在。",
+            toast=True,
+            sticky=True,
+        )
     if text.startswith("桥接已停止。"):
         return Notice(
             "idle", "已停止桥接", "再按一下豆上的键，把豆上的录音也停掉。", toast=True, sticky=True

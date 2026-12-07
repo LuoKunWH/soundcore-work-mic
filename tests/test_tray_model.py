@@ -50,6 +50,7 @@ class TrayModelTests(unittest.TestCase):
             "已连上。请按下录音豆上的录音键，灯变色后对着它说话。": "waiting",
             "正在传输声音。请在要用的软件里把麦克风选成 CABLE Output。": "running",
             "录音已暂停，连接还在。再按一下录音豆上的录音键，就会接着传声。": "waiting",
+            "连接断了，桥接已停止。豆里的录音还在。": None,
             "已取消，未连接。": None,
             "桥接已停止。请再按一下录音豆上的键，把豆上的录音停掉。": None,
             "没有找到录音豆。请把它靠近电脑，并先断开手机上的连接后再试。": None,
@@ -78,6 +79,16 @@ class TrayModelTests(unittest.TestCase):
             notice = model.interpret(text)
             self.assertEqual(notice.tone, "error", text)
             self.assertTrue(notice.toast and notice.sticky and notice.title, text)
+
+    def test_link_loss_returns_to_idle_and_keeps_the_recording(self) -> None:
+        notice = model.interpret("连接断了，桥接已停止。豆里的录音还在。")
+        self.assertEqual(notice.tone, "idle")
+        self.assertIsNone(notice.state)
+        self.assertEqual(notice.title, "连接断了")
+        self.assertIn("桥接已停止", notice.body)
+        self.assertIn("豆里的录音还在", notice.body)
+        self.assertTrue(notice.toast and notice.sticky)
+        self.assertEqual(model.state_view("idle").tone, "idle")
 
     def test_user_stop_is_a_reminder_not_an_error(self) -> None:
         notice = model.interpret("桥接已停止。请再按一下录音豆上的键，把豆上的录音停掉。")

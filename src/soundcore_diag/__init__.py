@@ -1,3 +1,3 @@
 """Minimal D3200 diagnostic. Importing this package does not touch Bluetooth."""
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
