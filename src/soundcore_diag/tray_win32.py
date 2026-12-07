@@ -102,6 +102,8 @@ MONITOR_DEFAULTTONEAREST = 2
 WH_MOUSE_LL = 14
 TME_LEAVE = 0x00000002
 ERROR_ALREADY_EXISTS = 183
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
 MB_YESNO = 0x04
 MB_ICONWARNING = 0x30
 MB_ICONINFORMATION = 0x40
@@ -258,7 +260,9 @@ _H = wintypes.HWND
 
 _sig(kernel32.GetModuleHandleW, wintypes.HMODULE, wintypes.LPCWSTR)
 _sig(kernel32.CreateMutexW, wintypes.HANDLE, _P, wintypes.BOOL, wintypes.LPCWSTR)
+_sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
 _sig(kernel32.GetLastError, wintypes.DWORD)
+_sig(kernel32.SetLastError, None, wintypes.DWORD)
 _sig(kernel32.GetCurrentThreadId, wintypes.DWORD)
 
 _sig(user32.RegisterClassExW, wintypes.ATOM, ctypes.POINTER(WNDCLASSEXW))
@@ -279,7 +283,16 @@ _sig(user32.GetMessageW, _INT, ctypes.POINTER(MSG), _H, wintypes.UINT, wintypes.
 _sig(user32.TranslateMessage, wintypes.BOOL, ctypes.POINTER(MSG))
 _sig(user32.DispatchMessageW, LRESULT, ctypes.POINTER(MSG))
 _sig(user32.PostMessageW, wintypes.BOOL, _H, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_sig(
+    user32.SendMessageTimeoutW,
+    LRESULT,
+    _H, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+)
 _sig(user32.PostQuitMessage, None, _INT)
+_sig(user32.FindWindowW, _H, wintypes.LPCWSTR, wintypes.LPCWSTR)
+_sig(user32.RegisterWindowMessageW, wintypes.UINT, wintypes.LPCWSTR)
+_sig(user32.AllowSetForegroundWindow, wintypes.BOOL, wintypes.DWORD)
 _sig(user32.MessageBoxW, _INT, _H, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT)
 _sig(user32.LoadImageW, wintypes.HANDLE, wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, _INT, _INT, wintypes.UINT)
 _sig(user32.LoadIconW, wintypes.HICON, wintypes.HINSTANCE, _P)

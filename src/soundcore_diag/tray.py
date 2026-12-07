@@ -12,6 +12,8 @@ From that window the user can also preview one completed recording. Preview
 plays on the current speakers, does not save the audio, and does not mark
 the file for deletion or switch the microphone.
 It never prints Bluetooth addresses in the user-facing notifications.
+A second launch does not start another bridge. It asks the running copy
+to show the panel and to put the tray icon back if the shell dropped it.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import time
 import traceback
 from pathlib import Path
 
+from soundcore_diag import tray_instance as instance
 from soundcore_diag import tray_model as model
 from soundcore_diag.recording_store import FILE_NAME, RecordingStore
 from soundcore_diag.tray_model import TITLE
@@ -39,7 +42,6 @@ TRAY_CLICK_GUARD_SEC = 0.4
 ID_START = 1001
 ID_STOP = 1002
 ID_EXIT = 1003
-MUTEX_NAME = "Local\\KunSoundcoreWorkMicTray"
 SOUND_SETTINGS = "ms-settings:sound"
 
 _ICON_FILES = {
@@ -62,6 +64,8 @@ class TrayApp:
         self.ui = tray_ui
         self.hwnd = None
         self.mutex = None
+        self._taskbar_msg = 0
+        self._panel_requested = False
         self.nid = None
         self.state = "idle"
         self.notice: model.Notice | None = None
@@ -123,20 +127,87 @@ class TrayApp:
             self.icons[tone] = handle
 
     def already_running(self) -> bool:
-        self.mutex = self.w.kernel32.CreateMutexW(None, True, MUTEX_NAME)
+        # CreateMutex sets ERROR_ALREADY_EXISTS only when that name is taken.
+        # Clear a stale last-error first, so a new mutex is not reported as taken.
+        self.w.kernel32.SetLastError(0)
+        self.mutex = self.w.kernel32.CreateMutexW(None, True, instance.MUTEX_NAME)
         return self.w.kernel32.GetLastError() == self.w.ERROR_ALREADY_EXISTS
+
+    def _close_mutex_handle(self) -> None:
+        """Drop our handle. The running copy keeps the mutex alive."""
+        handle = self.mutex
+        self.mutex = None
+        if handle:
+            self.w.kernel32.CloseHandle(handle)
+
+    def _peer_hwnd(self):
+        return self.w.user32.FindWindowW(instance.WINDOW_CLASS, None)
+
+    def _has_peer_window(self) -> bool:
+        return bool(self._peer_hwnd())
+
+    def _signal_message(self, message: int) -> bool:
+        """Ask the running window to handle message. True only on SHOW_ACK."""
+        hwnd = self._peer_hwnd()
+        if not hwnd:
+            return False
+        pid = ctypes.wintypes.DWORD()
+        self.w.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            # This process is in front. Let the running one take the panel.
+            self.w.user32.AllowSetForegroundWindow(pid.value)
+        replied = ctypes.c_size_t()
+        sent = self.w.user32.SendMessageTimeoutW(
+            hwnd,
+            message,
+            0,
+            0,
+            self.w.SMTO_ABORTIFHUNG | self.w.SMTO_BLOCK,
+            instance.SIGNAL_TIMEOUT_MS,
+            ctypes.byref(replied),
+        )
+        return instance.signal_answered(bool(sent), int(replied.value))
+
+    def _signal_show(self) -> bool:
+        return self._signal_message(instance.WM_SHOW)
+
+    def _raise_peer_panel(self) -> None:
+        """Bring the panel forward after the running copy has opened it.
+
+        The last foreground call is SendMessage into that copy, so the panel
+        stays in front when this process exits.
+        """
+
+        def find_panel():
+            return self.w.user32.FindWindowW(instance.PANEL_CLASS, None)
+
+        def raise_hwnd(_hwnd) -> None:
+            self._signal_message(instance.WM_RAISE)
+
+        try:
+            instance.await_panel(find_panel, raise_hwnd, time.sleep, time.monotonic)
+        except Exception:
+            self._log("second launch: panel raise failed\n" + traceback.format_exc())
 
     def run(self) -> int:
         w = self.w
         w.enable_dpi_awareness()
-        if self.already_running():
-            w.user32.MessageBoxW(
-                None,
-                f"{TITLE}已经在运行了，请在任务栏右下角找到它的图标。\n\n"
-                "如果刚更新过程序，请先点图标，在面板里点「退出」，再重新启动，新版本才会生效。",
-                TITLE,
-                0x40,
-            )
+        owns_lock = not self.already_running()
+        if not owns_lock:
+            # This handle does not own the mutex. Drop it before waiting, so a
+            # copy that has already exited does not leave the name behind.
+            self._close_mutex_handle()
+        outcome = instance.second_launch(
+            owns_lock=owns_lock,
+            find_window=self._has_peer_window,
+            signal=self._signal_show,
+            raise_panel=self._raise_peer_panel,
+            sleep=time.sleep,
+        )
+        if outcome != instance.START:
+            self._log(f"second launch: {outcome}")
+            if outcome == instance.UNREACHABLE:
+                w.user32.MessageBoxW(None, instance.UNREACHABLE_MESSAGE, TITLE, w.MB_ICONINFORMATION)
             return 0
         from soundcore_diag import version
 
@@ -148,7 +219,7 @@ class TrayApp:
         cls.lpfnWndProc = self.wndproc
         cls.hInstance = hinst
         cls.hIcon = self.icons["idle"]
-        cls.lpszClassName = "KunSoundcoreWorkMicTrayWindow"
+        cls.lpszClassName = instance.WINDOW_CLASS
         if not w.user32.RegisterClassExW(ctypes.byref(cls)):
             w.user32.MessageBoxW(None, "无法注册托盘窗口。", TITLE, 0x10)
             return 2
@@ -160,6 +231,7 @@ class TrayApp:
         if not self.hwnd:
             w.user32.MessageBoxW(None, "无法创建托盘窗口。", TITLE, 0x10)
             return 2
+        self._taskbar_msg = int(w.user32.RegisterWindowMessageW(instance.TASKBAR_MESSAGE) or 0)
         w.user32.ShowWindow(self.hwnd, w.SW_HIDE)
         self._add_icon()
         self._show_toast(model.STARTED)
@@ -169,20 +241,72 @@ class TrayApp:
             w.user32.DispatchMessageW(ctypes.byref(msg))
         return 0
 
-    def _add_icon(self) -> None:
+    def _bind_icon(self) -> None:
         w = self.w
-        self.nid = w.NOTIFYICONDATAW()
-        self.nid.cbSize = ctypes.sizeof(w.NOTIFYICONDATAW)
-        self.nid.hWnd = self.hwnd
-        self.nid.uID = 1
-        self.nid.uFlags = w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP | w.NIF_SHOWTIP
-        self.nid.uCallbackMessage = WM_TRAY
-        self.nid.hIcon = self.icons["idle"]
-        self.nid.szTip = model.tooltip("idle")
-        if not w.shell32.Shell_NotifyIconW(w.NIM_ADD, ctypes.byref(self.nid)):
-            raise RuntimeError("无法创建托盘图标")
-        self.nid.uVersion = w.NOTIFYICON_VERSION_4
-        w.shell32.Shell_NotifyIconW(w.NIM_SETVERSION, ctypes.byref(self.nid))
+        nid = self.nid
+        if nid is None:
+            nid = w.NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(w.NOTIFYICONDATAW)
+            nid.uID = 1
+            self.nid = nid
+        tone = model.state_view(self.state).tone
+        nid.hWnd = self.hwnd
+        nid.uFlags = w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP | w.NIF_SHOWTIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.icons.get(tone) or self.icons.get("idle")
+        nid.szTip = model.tooltip(self.state)[:127]
+
+    def _notify(self, action: int) -> bool:
+        return bool(self.w.shell32.Shell_NotifyIconW(action, ctypes.byref(self.nid)))
+
+    def _set_icon_version(self) -> None:
+        self.nid.uVersion = self.w.NOTIFYICON_VERSION_4
+        self._notify(self.w.NIM_SETVERSION)
+
+    def _add_icon(self) -> None:
+        """Create the tray icon, retrying while the shell is not ready yet."""
+        w = self.w
+        self._bind_icon()
+        for attempt in range(instance.ADD_ATTEMPTS):
+            if self._notify(w.NIM_ADD):
+                self._set_icon_version()
+                return
+            self._notify(w.NIM_DELETE)
+            if attempt + 1 < instance.ADD_ATTEMPTS:
+                time.sleep(instance.ADD_PAUSE_S)
+        raise RuntimeError("无法创建托盘图标")
+
+    def _ensure_icon(self, *, force: bool) -> bool:
+        """Put the tray icon back when the shell has dropped it.
+
+        A routine refresh only adds again. It does not delete, so a modify
+        that fails while the icon is still there cannot remove it. force is
+        the second launch and the Explorer restart: it also checks the
+        shell's rectangle, and deletes a stuck entry only when adding is
+        refused.
+        """
+        w = self.w
+        self._bind_icon()
+        modify_ok = self._notify(w.NIM_MODIFY)
+        visible = None
+        if force and modify_ok:
+            visible = self._icon_rect() is not None
+        if instance.icon_action(modify_ok=modify_ok, visible=visible) == instance.KEEP_ICON:
+            return True
+        if self._notify(w.NIM_ADD):
+            self._set_icon_version()
+            self._log("tray icon restored")
+            return True
+        if not force:
+            self._log("tray icon restore failed")
+            return False
+        self._notify(w.NIM_DELETE)
+        if self._notify(w.NIM_ADD):
+            self._set_icon_version()
+            self._log("tray icon restored")
+            return True
+        self._log("tray icon restore failed")
+        return False
 
     def _icon_rect(self):
         """Screen rectangle of the tray icon, or None if the shell won't say."""
@@ -202,13 +326,8 @@ class TrayApp:
 
     def _refresh(self) -> None:
         """Bring the tray icon, the tooltip and an open panel in line with the state."""
-        if self.nid is not None:
-            w = self.w
-            tone = model.state_view(self.state).tone
-            self.nid.hIcon = self.icons.get(tone) or self.icons["idle"]
-            self.nid.szTip = model.tooltip(self.state)[:127]
-            self.nid.uFlags = w.NIF_MESSAGE | w.NIF_ICON | w.NIF_TIP | w.NIF_SHOWTIP
-            w.shell32.Shell_NotifyIconW(w.NIM_MODIFY, ctypes.byref(self.nid))
+        if self.hwnd is not None and self.icons:
+            self._ensure_icon(force=False)
         panel = self._open_menu
         if panel is not None:
             panel.refresh()
@@ -560,6 +679,56 @@ class TrayApp:
         if attached and fg_tid:
             w.user32.AttachThreadInput(w.kernel32.GetCurrentThreadId(), fg_tid, False)
 
+    def _has_panel(self) -> bool:
+        panel = self._open_menu
+        return bool(panel is not None and getattr(panel, "hwnd", None))
+
+    def _post_open_panel(self) -> bool:
+        """Ask our own loop to open the panel.
+
+        Opening it here would nest a message loop inside the other process's
+        SendMessage, and that call would not return until the panel closed.
+        """
+        if self._panel_requested:
+            return True
+        self._panel_requested = True
+        if self.w.user32.PostMessageW(self.hwnd, instance.WM_OPEN_PANEL, 0, 0):
+            return True
+        self._panel_requested = False
+        return False
+
+    def _on_show_request(self) -> int:
+        self._log("second launch")
+        icon_ok = False
+        try:
+            icon_ok = self._ensure_icon(force=True)
+        except Exception:
+            self._log("tray icon restore failed\n" + traceback.format_exc())
+        try:
+            if instance.show_panel(open_already=self._has_panel()) == instance.RAISE_PANEL:
+                self._bring_to_foreground(self._open_menu.hwnd)
+                return instance.SHOW_ACK
+            if self._post_open_panel() or icon_ok:
+                return instance.SHOW_ACK
+        except Exception:
+            self._log("second launch: panel failed\n" + traceback.format_exc())
+        return 0
+
+    def _open_panel_requested(self) -> None:
+        """Open or raise the panel. A second launch never toggles it closed."""
+        self._panel_requested = False
+        if instance.show_panel(open_already=self._has_panel()) == instance.RAISE_PANEL:
+            self._bring_to_foreground(self._open_menu.hwnd)
+            return
+        self._ignore_tray_until = 0.0
+        self._menu_open = False
+        self._popup()
+
+    def _on_raise_request(self) -> int:
+        if self._has_panel():
+            self._bring_to_foreground(self._open_menu.hwnd)
+        return instance.SHOW_ACK
+
     def _popup(self) -> None:
         now = time.monotonic()
         if now < self._ignore_tray_until:
@@ -600,6 +769,20 @@ class TrayApp:
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         w = self.w
+        if msg == instance.WM_SHOW:
+            return self._on_show_request()
+        if msg == instance.WM_OPEN_PANEL:
+            self._open_panel_requested()
+            return 0
+        if msg == instance.WM_RAISE:
+            return self._on_raise_request()
+        # Explorer broadcasts this after it restarts and drops every tray icon.
+        if self._taskbar_msg and msg == self._taskbar_msg:
+            try:
+                self._ensure_icon(force=True)
+            except Exception:
+                self._log("tray icon restore failed\n" + traceback.format_exc())
+            return 0
         if msg == WM_TRAY:
             event = lparam & 0xFFFF
             if event in (
