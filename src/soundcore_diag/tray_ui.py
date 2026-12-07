@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from soundcore_diag import tray_win32 as w
 from soundcore_diag import version
+from soundcore_diag.tray_instance import PANEL_CLASS
 from soundcore_diag.tray_model import (
     BEAN_BODY,
     BEAN_CLIP,
@@ -627,7 +628,7 @@ class PanelWindow:
     bridge keeps the panel open, so the next step is always in view.
     """
 
-    CLASS_NAME = "KunSoundcoreWorkMicTrayPanel"
+    CLASS_NAME = PANEL_CLASS
     _registered = False
 
     def __init__(self, owner) -> None:
