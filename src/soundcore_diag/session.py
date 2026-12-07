@@ -15,6 +15,7 @@ microphone: after the device ends a transfer, and once at the start for any
 left over from an earlier session. It lists the recordings (1B/0E), never
 deletes the file the device still has open, sends one 1A/10 per file, and
 lists again; only a file missing from that second list counts as deleted.
+A link that drops, or a live transfer that stops notifying, does not delete.
 manage_recordings() uses the same steps for the cleanup window.
 
 preview_recording() is the historical exception. It sends 1A/07 with flag 0
@@ -158,6 +159,7 @@ class _Runner:
         stop=None,
         on_rearm=None,
         cleanup: CleanupHooks | None = None,
+        notify_stall: float | None = None,
     ):
         self.link = link
         self.cleanup = cleanup
@@ -166,6 +168,8 @@ class _Runner:
         self.deadline = deadline
         self.pcm_timeout = pcm_timeout
         self.command_timeout = command_timeout
+        self.notify_stall = notify_stall
+        self._heard = time.monotonic()
         self.sink = sink
         self._stop = stop
         self._on_rearm = on_rearm
@@ -204,29 +208,72 @@ class _Runner:
     def _overflow(self) -> bool:
         return bool(getattr(self.link, "overflow", False))
 
+    def _link_lost(self) -> bool:
+        """True when the stack has already reported the GATT link as gone.
+
+        Packet silence is not loss: waiting for the record button, and a
+        paused transfer, both sit with no audio notifications while the
+        link is still up.
+        """
+        if getattr(self.link, "lost", False):
+            return True
+        probe = getattr(self.link, "link_lost", None)
+        if not callable(probe):
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
+    def _stall_hit(self) -> bool:
+        limit = self.notify_stall
+        if limit is None or limit <= 0:
+            return False
+        return (time.monotonic() - self._heard) >= limit
+
     async def _write(self, frame: bytes) -> None:
+        if self._link_lost():
+            raise LinkClosed()
         assert_tx_frame(frame)
-        await self.link.write(frame)
+        try:
+            await self.link.write(frame)
+        except LinkClosed:
+            raise
+        except Exception:
+            if self._link_lost():
+                raise LinkClosed() from None
+            raise
         self.result.commands.append((frame[5], frame[6]))
 
     async def _next_packet(self, timeout: float) -> Packet | None:
         if self._user_stop():
             raise _UserStop()
+        if self._link_lost():
+            raise LinkClosed()
         if self.pending:
             return self.pending.popleft()
         end = time.monotonic() + max(0.0, timeout)
         while time.monotonic() < end:
             if self._user_stop():
                 raise _UserStop()
+            if self._link_lost():
+                raise LinkClosed()
             if self.pending:
                 return self.pending.popleft()
             remain = end - time.monotonic()
             try:
-                chunk = await asyncio.wait_for(self.link.queue.get(), remain)
+                # Poll so a link that died without a queued sentinel is noticed
+                # during a long command wait, not only when the wait expires.
+                chunk = await asyncio.wait_for(self.link.queue.get(), min(remain, 0.2))
             except TimeoutError:
-                return None
+                if self._link_lost():
+                    raise LinkClosed()
+                if time.monotonic() >= end:
+                    return None
+                continue
             if chunk is None:
                 raise LinkClosed()
+            self._heard = time.monotonic()
             self.result.notify_count += 1
             self.buffer.extend(chunk)
             self.pending.extend(drain_packets(self.buffer))
@@ -291,6 +338,10 @@ class _Runner:
         expected: int | None = None
         head_ready = False
         played_up_to = self._played.get(file_id, 0)
+        # Stall is measured from this transfer, not from the quiet wait that
+        # preceded it (the record button, or a pause). Any notification counts,
+        # including a silent Opus frame. Quiet speech still sends slices.
+        self._heard = time.monotonic()
         while not self._timed_out():
             if self._user_stop():
                 self.result.stop_reason = "stopped"
@@ -307,6 +358,9 @@ class _Runner:
                 return
             packet = await self._next_packet(self._wait_slice(0.2))
             if packet is None:
+                if self._stall_hit():
+                    self.result.stop_reason = "disconnected"
+                    return
                 continue
             if packet.cmd_type == 0x1A and packet.cmd_id == 0x06:
                 new_id = parse_active_file_id(packet.payload)
@@ -544,7 +598,9 @@ class _Runner:
         self.result.case_battery_percent = info.case_battery_percent
 
     async def _stop_transfer(self) -> None:
-        if self.transfer_started and not self.link.closed:
+        # A link that is already gone cannot take 1A/11. Skipping the write
+        # avoids waiting out the send timeout before the tray can go idle.
+        if self.transfer_started and not self.link.closed and not self._link_lost():
             self.transfer_started = False
             try:
                 # 1A/11 is sent at most once. On firmware that keeps sending
@@ -701,11 +757,15 @@ async def run_diagnostic(
     stop=None,
     on_rearm=None,
     cleanup: CleanupHooks | None = None,
+    notify_stall: float | None = None,
 ) -> SessionResult:
     """Run one session. on_rearm, if given, keeps the connection after the
     device ends a transfer and is called each time the session goes back to
     waiting for the next recording. cleanup, if given, deletes the
-    recordings streamed as a microphone (see CleanupHooks)."""
+    recordings streamed as a microphone (see CleanupHooks). notify_stall,
+    when set, ends an open live transfer that receives no notification for
+    that many seconds. It does not apply while waiting for the record button
+    or while a transfer is paused: those states are silent on purpose."""
     runner = _Runner(
         link,
         decoder,
@@ -716,6 +776,7 @@ async def run_diagnostic(
         stop=stop,
         on_rearm=on_rearm,
         cleanup=cleanup,
+        notify_stall=notify_stall,
     )
     return await runner.run()
 
