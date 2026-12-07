@@ -5,11 +5,15 @@ address the operator typed. It sends device info, the ECDH handshake, and one
 realtime transfer request for the file id carried by notification 1A/06.
 Cleanup sends 1A/11 only after that request, then disconnects. The tray bridge
 keeps the connection when the device ends a transfer, and asks again only
-after the next 1A/06. With cleanup hooks it lists and deletes the recordings
-it streamed; run_recordings() connects only to list or delete recordings for
-the cleanup window. run_preview() pulls one completed file (1A/07 flag 0)
-and plays it on the current default speakers. It never sends recording
-start, pause, or stop, and it does not change default devices.
+after the next 1A/06. If Bleak reports the GATT link dropped, or an open live
+transfer receives no notification for LIVE_NOTIFY_STALL seconds, the bridge
+stops and does not delete recordings. Waiting for the record button and a
+paused transfer are silent on purpose, so only a reported disconnect ends
+those. With cleanup hooks it lists and deletes the recordings it streamed;
+run_recordings() connects only to list or delete recordings for the cleanup
+window. run_preview() pulls one completed file (1A/07 flag 0) and plays it
+on the current default speakers. It never sends recording start, pause, or
+stop, and it does not change default devices.
 """
 
 from __future__ import annotations
@@ -29,6 +33,15 @@ D3200_SERVICE = "020cf5da-0000-1000-8000-00805f9b34fb"
 WRITE_CHAR = "00007777-0000-1000-8000-00805f9b34fb"
 NOTIFY_CHAR = "00008888-0000-1000-8000-00805f9b34fb"
 SCAN_SECONDS = 8.0
+# Live audio keeps notifying, including through quiet speech (about one slice
+# every 20 ms). Five seconds with no notification is a lost radio, not a
+# pause in the room: short enough that walking away clears the green icon on
+# its own, long enough that a brief interference gap does not flap the tray.
+# Preview uses a longer stall because a historical file read is bursty.
+# Waiting for the record button, and a paused recording, send no audio, so
+# this stall is not applied there; those states end when the stack reports
+# the GATT link dropped.
+LIVE_NOTIFY_STALL = 5.0
 _COINIT_MULTITHREADED = 0x0
 _S_OK = 0
 _S_FALSE = 1
@@ -111,7 +124,50 @@ class BleakLink:
         self.write_char = None
         self.notify_char = None
         self.response = True
+        self.lost = False
         self.loop = asyncio.get_running_loop()
+
+    def mark_lost(self) -> None:
+        """The OS or the stack dropped the GATT link. Wake the reader.
+
+        Bleak's disconnected callback is scheduled on the asyncio loop, and
+        on Windows it can also run as the stack synthesizes a disconnect.
+        Queue a sentinel the session already treats as LinkClosed. Safe to
+        call more than once, including from the thread that owns the loop.
+        """
+        self.lost = True
+        if self.closed:
+            return
+
+        def _put() -> None:
+            if self.closed:
+                return
+            try:
+                self.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                # The reader also polls link_lost(), so a full queue still ends.
+                pass
+
+        try:
+            if self.loop.is_closed():
+                return
+            self.loop.call_soon_threadsafe(_put)
+        except RuntimeError:
+            pass
+
+    def link_lost(self) -> bool:
+        """True after mark_lost, or when Bleak already reports the link down.
+
+        is_connected is checked because a session-closed event can update the
+        client before, or without, our callback running. A probe that throws
+        is not treated as loss: the callback remains the signal.
+        """
+        if self.lost or self.closed:
+            return True
+        try:
+            return not bool(self.client.is_connected)
+        except Exception:
+            return False
 
     def _on_notify(self, _char, data: bytearray) -> None:
         payload = bytes(data)
@@ -181,6 +237,34 @@ class BleakLink:
             self.queue.put_nowait(None)
         except Exception:
             pass
+
+
+def _open_link(device, timeout: float):
+    """One Bleak client with a disconnect callback, wrapped as a BleakLink.
+
+    Without the callback, walking out of range never puts a sentinel on the
+    notify queue, so the tray session keeps its last icon. The callback is
+    installed before connect(), and it does not record the device address.
+    """
+    from bleak import BleakClient
+
+    holder: dict[str, BleakLink] = {}
+
+    def on_disconnect(_client=None) -> None:
+        link = holder.get("link")
+        if link is not None:
+            link.mark_lost()
+
+    client = BleakClient(
+        device,
+        disconnected_callback=on_disconnect,
+        pair=False,
+        timeout=timeout,
+        services=[D3200_SERVICE],
+    )
+    link = BleakLink(client)
+    holder["link"] = link
+    return link
 
 
 async def _discover(scanner_cls, timeout: float, stop=None):
@@ -278,7 +362,7 @@ async def run_address(address: str, seconds: int | None, to_cable: bool = False)
             )
             print("其他程序请把麦克风选成 CABLE Output。本程序只写 CABLE Input。")
             print("没有修改系统默认扬声器或麦克风。")
-        from bleak import BleakClient, BleakScanner
+        from bleak import BleakScanner
 
         flag = {"stop": False}
         loop = asyncio.get_running_loop()
@@ -321,15 +405,9 @@ async def run_address(address: str, seconds: int | None, to_cable: bool = False)
             remain = deadline_budget - time.monotonic()
             connect_timeout = min(10.0, max(1.0, remain))
             bridge_deadline = deadline_budget
-        client = BleakClient(
-            device,
-            pair=False,
-            timeout=connect_timeout,
-            services=[D3200_SERVICE],
-        )
-        link = BleakLink(client)
+        link = _open_link(device, connect_timeout)
         try:
-            await client.connect()
+            await link.client.connect()
             if stop():
                 print("已取消，已断开。")
                 return 2
@@ -355,6 +433,7 @@ async def run_address(address: str, seconds: int | None, to_cable: bool = False)
                 command_timeout=5.0,
                 sink=sink,
                 stop=stop,
+                notify_stall=LIVE_NOTIFY_STALL if to_cable else None,
             )
             _print_result(result)
             if result.pcm_frames > 0 and result.stop_reason in {
@@ -387,7 +466,7 @@ async def run_address(address: str, seconds: int | None, to_cable: bool = False)
 async def _connect_nearest(status, should_stop):
     """Scan once, connect to the strongest D3200 and subscribe.
     Returns the link, or None after reporting why not."""
-    from bleak import BleakClient, BleakScanner
+    from bleak import BleakScanner
 
     status("正在扫描录音豆…")
     found = await _discover(BleakScanner, SCAN_SECONDS, should_stop)
@@ -404,15 +483,9 @@ async def _connect_nearest(status, should_stop):
         return None
     matches.sort(key=lambda item: item[0], reverse=True)
     status("已找到录音豆，正在连接…")
-    client = BleakClient(
-        matches[0][1],
-        pair=False,
-        timeout=10.0,
-        services=[D3200_SERVICE],
-    )
-    link = BleakLink(client)
+    link = _open_link(matches[0][1], 10.0)
     try:
-        await client.connect()
+        await link.client.connect()
         if should_stop():
             status("已取消，已断开。")
             await link.close()
@@ -563,6 +636,7 @@ async def run_cable_session(stop=None, on_status=None, cleanup=None, on_log=None
                 stop=should_stop,
                 on_rearm=_on_rearm,
                 cleanup=cleanup,
+                notify_stall=LIVE_NOTIFY_STALL,
             )
             _print_result(result)
             emit(
@@ -572,6 +646,9 @@ async def run_cable_session(stop=None, on_status=None, cleanup=None, on_log=None
                 f"writes={result.cable_writes} reason={result.stop_reason}"
             )
             reason = _REASONS.get(result.stop_reason, "已停止")
+            if result.stop_reason == "disconnected":
+                status("连接断了，桥接已停止。豆里的录音还在。")
+                return 2
             if result.stop_reason == "stopped":
                 status("桥接已停止。请再按一下录音豆上的键，把豆上的录音停掉。")
                 return 0
