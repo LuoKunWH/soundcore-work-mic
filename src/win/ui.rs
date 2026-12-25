@@ -11,7 +11,7 @@ use crate::tray_instance::PANEL_CLASS;
 use crate::preview::PreviewSnapshot;
 use crate::tray_model::{
     auto_clean_from_click, delete_prompt, preview_hint, preview_outcome_text, preview_pace,
-    preview_status, recordings_summary, state_view, Notice, RecordingRow, STEPS, TITLE,
+    preview_status, state_view, Notice, RecordingRow, STEPS, TITLE,
 };
 use crate::version;
 use crate::win::glass::{apply_glass, Surface};
@@ -20,17 +20,20 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow, KillTimer,
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    SetTimer, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    SetTimer, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HCURSOR, IDC_ARROW, IDYES, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WH_MOUSE_LL,
+    MB_ICONWARNING, MB_YESNO, MSG, MSLLHOOKSTRUCT, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL,
     WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_VISIBLE,
 };
@@ -96,7 +99,15 @@ impl PanelWindow {
             let _ = SetTimer(hwnd, 1, 500, None);
             let _ = PostMessageW(hwnd, WM_ENABLE_DISMISS, WPARAM(0), LPARAM(0));
             let mut msg = MSG::default();
-            while IsWindow(hwnd).as_bool() && GetMessageW(&mut msg, None, 0, 0).into() {
+            while IsWindow(hwnd).as_bool() {
+                let result = GetMessageW(&mut msg, None, 0, 0);
+                if result.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    break;
+                }
+                if result.0 == -1 {
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -140,6 +151,7 @@ struct RecState {
     owner: Arc<Mutex<TrayHandle>>,
     rows: Vec<RecordingRow>,
     status: String,
+    summary: String,
     checked: HashSet<u32>,
     bridging: bool,
     busy: bool,
@@ -340,6 +352,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_CLICKED_OUTSIDE => {
             if panel_can_dismiss() {
+                crate::win::tray::ignore_tray_clicks();
                 close_panel();
             }
             LRESULT(0)
@@ -354,7 +367,17 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             let _ = KillTimer(hwnd, 1);
             remove_panel_hook();
             *PANEL_HWND.lock().unwrap() = 0;
-            PostQuitMessage(0);
+            if let Ok(tray) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                PCWSTR(wide(crate::tray_instance::WINDOW_CLASS).as_ptr()),
+                None,
+            ) {
+                let _ = PostMessageW(
+                    tray,
+                    windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -364,7 +387,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 fn reload_recordings(state: &mut RecState) {
     let owner = state.owner.lock().unwrap();
     state.rows = owner.recording_rows();
-    state.status = owner.recording_status();
+    state.status = owner.rec_status.clone();
+    state.summary = owner.recording_status();
     state.bridging = owner.state != "idle";
     state.busy = owner.rec_busy;
     state.listed = owner.recordings_listed();
@@ -389,6 +413,7 @@ fn paint_recordings(hwnd: HWND) {
         (
             state.rows.clone(),
             state.status.clone(),
+            state.summary.clone(),
             state.checked.clone(),
             state.bridging,
             state.busy,
@@ -403,9 +428,9 @@ fn paint_recordings(hwnd: HWND) {
     surface.text("豆里的录音", 16, 16, 16.0, [255, 255, 255, 255]);
     surface.fill_round(REC_W - 80, 14, 64, 28, 8, [56, 60, 74, 220]);
     surface.text("刷新", REC_W - 64, 20, 13.0, [255, 255, 255, 255]);
-    if let Some((rows, status, checked, bridging, busy, listed, _previewing, preview, scroll)) = snapshot {
+    if let Some((rows, status, summary, checked, bridging, busy, listed, _previewing, preview, scroll)) = snapshot {
         let idle = can_manage(bridging, busy, preview.is_some());
-        let summary = recordings_summary(bridging, busy, listed, &status, &rows);
+        let _ = (bridging, busy, listed);
         surface.text_wrapped(&summary, 16, 50, 12.0, (REC_W - 32) as f32, 16, [198, 202, 214, 255]);
         surface.fill_round(16, 78, REC_W - 32, 250, 10, [28, 32, 44, 140]);
         for (index, row) in rows.iter().skip(scroll).take(VISIBLE_ROWS).enumerate() {
@@ -456,7 +481,7 @@ fn paint_recordings(hwnd: HWND) {
             surface.fill_round(88, 386, 64, 26, 6, [56, 60, 74, 220]);
             surface.text("停止", 108, 392, 12.0, [255, 255, 255, 255]);
         } else {
-            let note = if status.is_empty() || status.starts_with("连接录音豆") || status.starts_with("正在") {
+            let note = if status.is_empty() {
                 preview_hint().to_string()
             } else {
                 status.clone()
@@ -516,6 +541,7 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
         owner: owner.clone(),
         rows: Vec::new(),
         status: String::new(),
+        summary: String::new(),
         checked: HashSet::new(),
         bridging: false,
         busy: false,
@@ -743,16 +769,23 @@ unsafe extern "system" fn recordings_proc(
     }
 }
 
-fn work_area() -> RECT {
+fn work_area_at(x: i32, y: i32) -> RECT {
     unsafe {
-        let mut work = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut RECT as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        work
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
     }
 }
 
@@ -765,7 +798,7 @@ fn panel_origin(icon: Option<RECT>) -> (i32, i32) {
         } else {
             (cursor.x, cursor.y)
         };
-        let work = work_area();
+        let work = work_area_at(cx, cy);
         let margin = 12;
         let x = (cx - PANEL_W / 2).clamp(work.left + margin, work.right - PANEL_W - margin);
         let y = if cy >= (work.top + work.bottom) / 2 {
@@ -919,15 +952,23 @@ pub fn hide_toast() {
     }
 }
 
-pub fn show_toast(notice: &Notice) {
+pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
     if !notice.toast || notice.title.is_empty() || panel_open() {
         return;
     }
     hide_toast();
     register("KunSoundcoreWorkMicTrayToast", Some(toast_proc));
     *TOAST_NOTICE.lock().unwrap() = Some(notice.clone());
+    *TOAST_ALPHA.lock().unwrap() = 0;
     unsafe {
-        let work = work_area();
+        let (cx, cy) = if let Some(rect) = anchor {
+            ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
+        } else {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            (cursor.x, cursor.y)
+        };
+        let work = work_area_at(cx, cy);
         let width = 280;
         let height = if notice.body.is_empty() { 56 } else { 78 };
         let hwnd = CreateWindowExW(
@@ -949,18 +990,25 @@ pub fn show_toast(notice: &Notice) {
         let _ = apply_glass(hwnd, width, height);
         paint_toast(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let life = if notice.tone == "error" {
-            9000
-        } else if notice.tone == "wait" {
-            8000
-        } else {
-            4500
-        };
-        let _ = SetTimer(hwnd, 2, life, None);
+        let _ = SetTimer(hwnd, TIMER_FADE_IN, 15, None);
     }
 }
 
 static TOAST_NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
+static TOAST_ALPHA: Mutex<u8> = Mutex::new(0);
+const TIMER_LIFE: usize = 1;
+const TIMER_FADE_IN: usize = 2;
+const TIMER_FADE_OUT: usize = 3;
+
+fn toast_life_ms(notice: &Notice) -> u32 {
+    if notice.tone == "error" {
+        9000
+    } else if notice.tone == "wait" {
+        8000
+    } else {
+        4500
+    }
+}
 
 fn paint_toast(hwnd: HWND) {
     let notice = TOAST_NOTICE.lock().unwrap().clone();
@@ -975,7 +1023,7 @@ fn paint_toast(hwnd: HWND) {
     if !notice.body.is_empty() {
         surface.text_wrapped(&notice.body, 16, 34, 12.0, (width - 32) as f32, 16, [198, 202, 214, 255]);
     }
-    surface.present(hwnd);
+    surface.present_alpha(hwnd, *TOAST_ALPHA.lock().unwrap());
 }
 
 unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -985,11 +1033,47 @@ unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_TIMER => {
+            let timer = wparam.0;
+            if timer == TIMER_FADE_IN {
+                let mut alpha = TOAST_ALPHA.lock().unwrap();
+                *alpha = alpha.saturating_add(40);
+                let done = *alpha == 255;
+                drop(alpha);
+                paint_toast(hwnd);
+                if done {
+                    let _ = KillTimer(hwnd, TIMER_FADE_IN);
+                    let life = TOAST_NOTICE
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(toast_life_ms)
+                        .unwrap_or(4500);
+                    let _ = SetTimer(hwnd, TIMER_LIFE, life, None);
+                }
+            } else if timer == TIMER_LIFE {
+                let _ = KillTimer(hwnd, TIMER_LIFE);
+                let _ = SetTimer(hwnd, TIMER_FADE_OUT, 15, None);
+            } else if timer == TIMER_FADE_OUT {
+                let mut alpha = TOAST_ALPHA.lock().unwrap();
+                *alpha = alpha.saturating_sub(40);
+                let done = *alpha == 0;
+                drop(alpha);
+                if done {
+                    hide_toast();
+                } else {
+                    paint_toast(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => {
             hide_toast();
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = KillTimer(hwnd, 2);
+            let _ = KillTimer(hwnd, TIMER_LIFE);
+            let _ = KillTimer(hwnd, TIMER_FADE_IN);
+            let _ = KillTimer(hwnd, TIMER_FADE_OUT);
             *TOAST_HWND.lock().unwrap() = 0;
             LRESULT(0)
         }

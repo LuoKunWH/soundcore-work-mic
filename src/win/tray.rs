@@ -40,7 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
     SetForegroundWindow, ShowWindow, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
     LR_LOADFROMFILE, MB_ICONINFORMATION, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, WM_APP,
-    WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -48,6 +49,8 @@ const WM_STATUS: u32 = WM_APP + 2;
 const WM_DONE: u32 = WM_APP + 3;
 const WM_RECORDINGS: u32 = WM_APP + 4;
 const TRAY_CLICK_GUARD: Duration = Duration::from_millis(400);
+const NIN_SELECT: u32 = 0x0400;
+const NIN_KEYSELECT: u32 = 0x0401;
 
 pub struct TrayHandle {
     pub state: String,
@@ -102,29 +105,35 @@ impl TrayHandle {
 
     pub fn start(&mut self) {
         if self.previewing() {
-            show_toast(&Notice {
-                tone: "connect".into(),
-                title: "正在试听录音".into(),
-                body: "点窗口里的「停止」，或等它播完，再开始桥接。".into(),
-                state: None,
-                toast: true,
-                sticky: false,
-            });
+            show_toast(
+                &Notice {
+                    tone: "connect".into(),
+                    title: "正在试听录音".into(),
+                    body: "点窗口里的「停止」，或等它播完，再开始桥接。".into(),
+                    state: None,
+                    toast: true,
+                    sticky: false,
+                },
+                icon_rect(HWND(self.hwnd as *mut _)),
+            );
             return;
         }
         if self.rec_busy {
-            show_toast(&Notice {
-                tone: "connect".into(),
-                title: "正在整理录音".into(),
-                body: "等这一步做完再开始桥接。".into(),
-                state: None,
-                toast: true,
-                sticky: false,
-            });
+            show_toast(
+                &Notice {
+                    tone: "connect".into(),
+                    title: "正在整理录音".into(),
+                    body: "等这一步做完再开始桥接。".into(),
+                    state: None,
+                    toast: true,
+                    sticky: false,
+                },
+                icon_rect(HWND(self.hwnd as *mut _)),
+            );
             return;
         }
         if self.state != "idle" {
-            show_toast(&crate::tray_model::busy());
+            show_toast(&crate::tray_model::busy(), icon_rect(HWND(self.hwnd as *mut _)));
             return;
         }
         self.notice = None;
@@ -158,7 +167,10 @@ impl TrayHandle {
 
     pub fn stop(&mut self) {
         if self.state == "idle" {
-            show_toast(&crate::tray_model::not_running());
+            show_toast(
+                &crate::tray_model::not_running(),
+                icon_rect(HWND(self.hwnd as *mut _)),
+            );
             return;
         }
         self.stop.store(true, Ordering::SeqCst);
@@ -512,7 +524,7 @@ pub fn run() -> i32 {
         handle.lock().unwrap().read_mics();
         *APP.lock().unwrap() = Some(handle);
         add_icon(hwnd);
-        show_toast(&started());
+        show_toast(&started(), icon_rect(hwnd));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             TranslateMessage(&msg);
@@ -688,6 +700,10 @@ fn load_icon(state: &str) -> HICON {
     }
 }
 
+pub fn ignore_tray_clicks() {
+    *IGNORE_TRAY_UNTIL.lock().unwrap() = Some(Instant::now() + TRAY_CLICK_GUARD);
+}
+
 fn refresh_tray() {
     let Some(app) = APP.lock().unwrap().clone() else {
         return;
@@ -731,7 +747,13 @@ fn drain_status() {
             app.notice = Some(notice.clone());
         }
         drop(app);
-        show_toast(&notice);
+        let hwnd = APP
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|app| app.lock().unwrap().hwnd)
+            .unwrap_or(0);
+        show_toast(&notice, icon_rect(HWND(hwnd as *mut _)));
     } else {
         drop(app);
     }
@@ -853,7 +875,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
     if msg == WM_TRAY {
         let event = (lparam.0 as u32) & 0xFFFF;
-        if event == WM_LBUTTONUP || event == WM_RBUTTONUP {
+        if matches!(
+            event,
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_LBUTTONDBLCLK | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT
+        ) {
             popup(hwnd);
             return LRESULT(0);
         }

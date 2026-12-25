@@ -252,6 +252,10 @@ impl Surface {
     }
 
     pub fn present(&self, hwnd: HWND) {
+        self.present_alpha(hwnd, 255);
+    }
+
+    pub fn present_alpha(&self, hwnd: HWND, alpha: u8) {
         unsafe {
             let screen = GetDC(HWND::default());
             let mem = CreateCompatibleDC(screen);
@@ -284,7 +288,7 @@ impl Surface {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             let _ = UpdateLayeredWindow(
