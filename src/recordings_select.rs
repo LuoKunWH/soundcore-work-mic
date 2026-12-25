@@ -86,6 +86,16 @@ pub fn wheel_rows(delta: i16) -> i32 {
     }
 }
 
+pub fn key_scroll_rows(key: u32, visible: usize) -> Option<i32> {
+    match key {
+        0x26 => Some(-1),                 // VK_UP
+        0x28 => Some(1),                  // VK_DOWN
+        0x21 => Some(-(visible as i32)),  // VK_PRIOR, Page Up
+        0x22 => Some(visible as i32),     // VK_NEXT, Page Down
+        _ => None,
+    }
+}
+
 pub fn row_at(y: i32, scroll: usize) -> Option<usize> {
     if y < ROW_TOP {
         return None;

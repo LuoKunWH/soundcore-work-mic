@@ -128,4 +128,11 @@ fn layered_bitmap_is_premultiplied_and_list_can_scroll() {
     assert_eq!(scroll_by(12, VISIBLE_ROWS, 4, 9), 5);
     assert_eq!(row_at(88, 3), Some(3));
     assert_eq!(row_at(122, 3), Some(4));
+    use soundcore_work_mic::recordings_select::key_scroll_rows;
+    assert_eq!(key_scroll_rows(0x26, VISIBLE_ROWS), Some(-1));
+    assert_eq!(key_scroll_rows(0x28, VISIBLE_ROWS), Some(1));
+    assert_eq!(key_scroll_rows(0x21, VISIBLE_ROWS), Some(-7));
+    assert_eq!(key_scroll_rows(0x22, VISIBLE_ROWS), Some(7));
+    assert_eq!(scroll_by(12, VISIBLE_ROWS, 0, -1), 0);
+    assert_eq!(scroll_by(12, VISIBLE_ROWS, 5, 7), 5);
 }

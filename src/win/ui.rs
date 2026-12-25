@@ -3,9 +3,9 @@
 #![cfg(windows)]
 
 use crate::recordings_select::{
-    can_manage, delete_all_ids, delete_selected_ids, retain_selectable, row_at, scroll_by,
-    select_all, select_mic, selected_rows, toggle_checked, wheel_rows, ROW_HEIGHT, ROW_TOP,
-    VISIBLE_ROWS,
+    can_manage, delete_all_ids, delete_selected_ids, key_scroll_rows, retain_selectable, row_at,
+    scroll_by, select_all, select_mic, selected_rows, toggle_checked, wheel_rows, ROW_HEIGHT,
+    ROW_TOP, VISIBLE_ROWS,
 };
 use crate::tray_instance::PANEL_CLASS;
 use crate::tray_model::{
@@ -21,10 +21,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    MessageBoxW, PostQuitMessage, RegisterClassExW, SetWindowPos, ShowWindow,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowPos,
+    ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, IDC_ARROW, IDYES,
     MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -104,6 +105,8 @@ struct PanelState {
 
 static PANEL_STATE: Mutex<Option<PanelState>> = Mutex::new(None);
 static REC_STATE: Mutex<Option<RecState>> = Mutex::new(None);
+static REC_HWND: Mutex<isize> = Mutex::new(0);
+const WM_PREVIEW_DONE: u32 = 0x8000 + 20;
 
 struct RecState {
     owner: Arc<Mutex<TrayHandle>>,
@@ -430,8 +433,26 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
             report.system_backdrop, report.frame_extended
         ));
         let _ = SetWindowPos(hwnd, None, 240, 120, REC_W, REC_H, SWP_NOZORDER);
+        *REC_HWND.lock().unwrap() = hwnd.0 as isize;
         paint_recordings(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+    }
+}
+
+pub fn notify_preview_finished() {
+    let hwnd = *REC_HWND.lock().unwrap();
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            HWND(hwnd as *mut _),
+            WM_PREVIEW_DONE,
+            WPARAM(0),
+            LPARAM(0),
+        );
     }
 }
 
@@ -445,6 +466,27 @@ unsafe extern "system" fn recordings_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             validate_paint(hwnd, || paint_recordings(hwnd));
+            LRESULT(0)
+        }
+        WM_PREVIEW_DONE => {
+            if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                reload_recordings(state);
+            }
+            paint_recordings(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let key = wparam.0 as u32;
+            if key == 0x1B {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            if let Some(rows) = key_scroll_rows(key, VISIBLE_ROWS) {
+                if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                    state.scroll = scroll_by(state.rows.len(), VISIBLE_ROWS, state.scroll, rows);
+                }
+                paint_recordings(hwnd);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -512,7 +554,10 @@ unsafe extern "system" fn recordings_proc(
             paint_recordings(hwnd);
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY => {
+            *REC_HWND.lock().unwrap() = 0;
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

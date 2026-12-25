@@ -233,6 +233,7 @@ impl TrayHandle {
                 .unwrap();
             let _ = runtime.block_on(run_preview(file_id, control, Arc::new(|line| log_line(line))));
             previewing.store(false, Ordering::SeqCst);
+            crate::win::ui::notify_preview_finished();
         });
     }
 }
