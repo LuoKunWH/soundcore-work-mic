@@ -1,5 +1,6 @@
-//! Smooth-inspired dark frosted glass Control Panel, Frameless Recordings Window, and Toast.
-//! Rendered with Windows 11/10 native DWM Acrylic + GDI+ 32bpp PARGB (zero fontdue heap overhead).
+//! Smooth-inspired dark frosted Liquid Glass Control Panel, Frameless Recordings Window, and Toast.
+//! Backed by Windows.UI.Composition (HostBackdropBrush + Saturation 1.55 + 20px rounded clip +
+//! soft floating shadow + fading luminous rim) and Direct2D/DirectWrite on D3D11 WARP.
 
 #![cfg(windows)]
 
@@ -15,10 +16,11 @@ use crate::tray_model::{
 };
 use crate::version;
 use crate::win::glass::{
-    apply_glass, argb, enable_dpi_awareness, monitor_at, rgb_argb, scale, scale_i, shade_rgb,
-    window_dpi, GlassCanvas, TextAlign, TextMeasurer,
+    enable_dpi_awareness, measure_text_px, monitor_at, scale, scale_i, shade_rgb, window_dpi,
+    wrap_text_px, D2dCanvas, GlassSurface, Rgba, TextAlign,
 };
 use crate::win::tray::TrayHandle;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
@@ -28,25 +30,30 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow, KillTimer, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetWindowRect, IsIconic, IsWindow, KillTimer, LoadCursorW, MessageBoxW,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HCURSOR, HHOOK, HTCAPTION, HWND_TOPMOST,
-    IDC_ARROW, IDYES, MA_ACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MSLLHOOKSTRUCT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
+    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HCURSOR, HHOOK, HTCAPTION, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDYES, MA_ACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_YESNO, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MINIMIZEBOX, WS_POPUP,
 };
 
-const PANEL_DIP_W: f32 = 324.0;
-const REC_DIP_W: f32 = 416.0;
-const REC_DIP_H: f32 = 556.0;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const PANEL_DIP_W: f32 = 336.0;
+const REC_DIP_W: f32 = 432.0;
+const REC_DIP_H: f32 = 576.0;
+const SHADOW_DIP: f32 = 26.0;
+const PANEL_RADIUS_DIP: f32 = 20.0;
+const TOAST_RADIUS_DIP: f32 = 16.0;
 
 const WM_PREVIEW_DONE: u32 = 0x8000 + 20;
 const WM_PREVIEW_PROGRESS: u32 = 0x8000 + 21;
@@ -58,30 +65,25 @@ const WM_RECORDINGS_CHANGED: u32 = 0x8000 + 25;
 const TIMER_PANEL_TICK: usize = 1;
 const TIMER_TOAST_LIFE: usize = 1;
 
-// Shared glass palette tuned for Smooth-style dark frosted acrylic
-const COL_TEXT_PRIMARY: u32 = argb(252, 250, 252, 255);
-const COL_TEXT_SECONDARY: u32 = argb(222, 212, 220, 236);
-const COL_TEXT_MUTED: u32 = argb(182, 184, 196, 216);
-const COL_TEXT_DISABLED: u32 = argb(115, 160, 170, 188);
+// Smooth dark-glass tonal palette: soft layered translucency, zero harsh wireframes.
+const COL_TEXT_PRIMARY: Rgba = Rgba::hex(0xF6F6F8, 1.0);
+const COL_TEXT_SECONDARY: Rgba = Rgba::white(0.70);
+const COL_TEXT_MUTED: Rgba = Rgba::white(0.46);
+const COL_TEXT_DISABLED: Rgba = Rgba::white(0.28);
 
-const COL_SURFACE_RECESS: u32 = argb(96, 6, 10, 18);
-const COL_SURFACE_RECESS_BORDER: u32 = argb(36, 255, 255, 255);
-const COL_SURFACE_CARD: u32 = argb(82, 8, 12, 22);
-const COL_SURFACE_CARD_BORDER: u32 = argb(42, 255, 255, 255);
+const COL_CARD: Rgba = Rgba::white(0.068);
+const COL_TRACK: Rgba = Rgba::white(0.085);
+const COL_RAISED: Rgba = Rgba::white(0.18);
+const COL_RAISED_HOVER: Rgba = Rgba::white(0.22);
 
-const COL_BTN_GLASS: u32 = argb(34, 255, 255, 255);
-const COL_BTN_GLASS_HOVER: u32 = argb(54, 255, 255, 255);
-const COL_BTN_GLASS_PRESS: u32 = argb(22, 255, 255, 255);
-const COL_BTN_GLASS_BORDER: u32 = argb(48, 255, 255, 255);
-const COL_BTN_DISABLED: u32 = argb(18, 255, 255, 255);
+const COL_BTN: Rgba = Rgba::white(0.10);
+const COL_BTN_HOVER: Rgba = Rgba::white(0.165);
+const COL_BTN_PRESS: Rgba = Rgba::white(0.07);
+const COL_BTN_DISABLED: Rgba = Rgba::white(0.045);
 
-const COL_SEG_ACTIVE_TOP: u32 = argb(72, 255, 255, 255);
-const COL_SEG_ACTIVE_BOT: u32 = argb(46, 232, 240, 255);
-const COL_SEG_ACTIVE_BORDER: u32 = argb(78, 255, 255, 255);
-
-const COL_ACCENT: u32 = 0x3B7BFF;
-const COL_DANGER: u32 = 0xE5484D;
-const COL_DIVIDER: u32 = argb(28, 255, 255, 255);
+const COL_DIVIDER: Rgba = Rgba::white(0.085);
+const COL_ACCENT: u32 = 0x6F8CFF;
+const COL_DANGER: u32 = 0xEA5460;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PanelModel {
@@ -119,6 +121,8 @@ struct HitItem {
 struct PanelLayout {
     width: i32,
     height: i32,
+    shadow_pad: i32,
+    radius: f32,
     dpi: u32,
     pad: f32,
     badge_size: f32,
@@ -139,7 +143,9 @@ struct PanelLayout {
     items: Vec<HitItem>,
 }
 
-fn panel_content<'a>(model: &'a PanelModel) -> (&'a str, &'a str, &'a str, crate::tray_model::StateView) {
+fn panel_content<'a>(
+    model: &'a PanelModel,
+) -> (&'a str, &'a str, &'a str, crate::tray_model::StateView) {
     let view = state_view(&model.state);
     if model.state == "idle" {
         if let Some(notice) = model.notice.as_ref().filter(|item| item.sticky) {
@@ -157,53 +163,49 @@ fn panel_content<'a>(model: &'a PanelModel) -> (&'a str, &'a str, &'a str, crate
 fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
     let s = |v: f32| scale(v, dpi);
     let width = scale_i(PANEL_DIP_W, dpi);
-    let pad = s(16.0);
+    let shadow_pad = scale_i(SHADOW_DIP, dpi);
+    let radius = s(PANEL_RADIUS_DIP);
+    let pad = s(20.0);
     let inner = width as f32 - pad * 2.0;
     let badge_size = s(36.0);
 
     let (_tone, _headline, hint, view) = panel_content(model);
-    let measurer = TextMeasurer::new();
 
     let hint_px = s(12.0);
-    let hint_line_h = s(17.0);
-    let hint_lines = measurer
-        .as_ref()
-        .map(|m| m.wrap(hint, hint_px, false, inner))
-        .unwrap_or_else(|| vec![hint.to_string()]);
-    let hint_lines = if hint_lines.is_empty() {
-        vec![hint.to_string()]
-    } else {
-        hint_lines
-    };
+    let hint_line_h = s(17.5);
+    let mut hint_lines = wrap_text_px(hint, hint_px, false, inner);
+    if hint_lines.is_empty() {
+        hint_lines.push(hint.to_string());
+    }
 
-    let dev_pad_x = s(11.0);
-    let dev_pad_y = s(8.0);
+    let dev_pad_x = s(13.0);
+    let dev_pad_y = s(10.0);
     let dev_px = s(12.5);
-    let dev_line_h = s(17.5);
+    let dev_line_h = s(18.0);
     let dev_text = if model.default_mic.trim().is_empty() {
         "读不到当前默认录音设备"
     } else {
         model.default_mic.as_str()
     };
-    let dev_lines = measurer
-        .as_ref()
-        .map(|m| m.wrap(dev_text, dev_px, false, (inner - dev_pad_x * 2.0).max(s(80.0))))
-        .unwrap_or_else(|| vec![dev_text.to_string()]);
-    let dev_lines = if dev_lines.is_empty() {
-        vec![dev_text.to_string()]
-    } else {
-        dev_lines
-    };
+    let mut dev_lines = wrap_text_px(
+        dev_text,
+        dev_px,
+        false,
+        (inner - dev_pad_x * 2.0).max(s(80.0)),
+    );
+    if dev_lines.is_empty() {
+        dev_lines.push(dev_text.to_string());
+    }
 
-    let mut y = pad + badge_size + s(14.0);
+    let mut y = pad + badge_size + s(16.0);
     let step_y = y;
-    y += s(4.0) + s(6.0) + s(15.0) + s(10.0);
+    y += s(4.0) + s(7.0) + s(15.0) + s(11.0);
 
     let hint_y = y;
-    y += (hint_lines.len() as f32 * hint_line_h).max(hint_line_h) + s(12.0);
+    y += (hint_lines.len() as f32 * hint_line_h).max(hint_line_h) + s(14.0);
 
     let mut items = Vec::with_capacity(9);
-    let cta_h = s(34.0);
+    let cta_h = s(36.0);
     items.push(HitItem {
         name: "primary",
         rect: BoxF {
@@ -214,10 +216,10 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: view.button_enabled,
     });
-    y += cta_h + s(12.0);
+    y += cta_h + s(14.0);
 
-    let row_h = s(30.0);
-    let switch_w = s(176.0);
+    let row_h = s(32.0);
+    let switch_w = s(180.0);
     let switch_x = pad + inner - switch_w;
     let half_w = switch_w * 0.5;
 
@@ -254,10 +256,10 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: sys_ok,
     });
-    y += row_h + s(10.0);
+    y += row_h + s(12.0);
 
     let dev_caption_h = s(14.0);
-    let dev_caption_gap = s(4.0);
+    let dev_caption_gap = s(5.0);
     let dev_text_h = (dev_lines.len() as f32 * dev_line_h).max(dev_line_h);
     let dev_card_h = dev_pad_y + dev_caption_h + dev_caption_gap + dev_text_h + dev_pad_y;
     let device_card_box = BoxF {
@@ -268,7 +270,7 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
     };
     let device_caption_y = y + dev_pad_y;
     let device_text_y = device_caption_y + dev_caption_h + dev_caption_gap;
-    y += dev_card_h + s(10.0);
+    y += dev_card_h + s(12.0);
 
     let clean_label_box = BoxF {
         x: pad,
@@ -302,13 +304,13 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: true,
     });
-    y += row_h + s(12.0);
+    y += row_h + s(14.0);
 
     let divider_y = y;
-    y += s(1.0) + s(7.0);
+    y += s(1.0) + s(9.0);
 
     let footer_h = s(30.0);
-    let footer_pad_x = s(8.0);
+    let footer_pad_x = s(12.0);
     let footer_gap = s(4.0);
     let cell_w = (width as f32 - footer_pad_x * 2.0 - footer_gap * 2.0) / 3.0;
     for (idx, name) in ["recordings", "settings", "exit"].iter().enumerate() {
@@ -323,11 +325,13 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
             enabled: true,
         });
     }
-    y += footer_h + s(9.0);
+    y += footer_h + s(12.0);
 
     PanelLayout {
         width,
         height: y.ceil() as i32,
+        shadow_pad,
+        radius,
         dpi,
         pad,
         badge_size,
@@ -364,12 +368,11 @@ fn segment_active(name: &str, model: &PanelModel) -> bool {
 }
 
 fn draw_panel_canvas(
-    canvas: &mut GlassCanvas,
+    canvas: &mut D2dCanvas,
     layout: &PanelLayout,
     model: &PanelModel,
     hover: i32,
     pressed: i32,
-    rounded: bool,
 ) {
     let dpi = layout.dpi;
     let s = |v: f32| scale(v, dpi);
@@ -378,16 +381,16 @@ fn draw_panel_canvas(
     let (tone, headline, _hint, view) = panel_content(model);
     let tone_color = tone_rgb(tone);
 
-    canvas.paint_glass_shell(dpi, rounded);
+    canvas.paint_top_sheen(dpi);
 
     // Header: Bean badge + title + version + headline + elapsed
     canvas.draw_bean_badge(pad, pad, layout.badge_size, tone);
 
-    let text_x = pad + layout.badge_size + s(11.0);
+    let text_x = pad + layout.badge_size + s(12.0);
     let right_x = layout.width as f32 - pad;
     let title_h = s(15.0);
     let ver = version::label(false);
-    let ver_w = (canvas.measure_text(&ver, s(10.5), false) + s(4.0)).min(inner * 0.48);
+    let ver_w = (measure_text_px(&ver, s(10.5), false) + s(6.0)).min(inner * 0.48);
     canvas.draw_text_line(
         &ver,
         right_x - ver_w,
@@ -415,7 +418,7 @@ fn draw_panel_canvas(
     let head_h = s(22.0);
     let mut elapsed_w = 0.0f32;
     if !model.elapsed.is_empty() {
-        elapsed_w = canvas.measure_text(&model.elapsed, s(12.5), false) + s(6.0);
+        elapsed_w = measure_text_px(&model.elapsed, s(12.5), false) + s(6.0);
         canvas.draw_text_line(
             &model.elapsed,
             right_x - elapsed_w,
@@ -435,13 +438,13 @@ fn draw_panel_canvas(
         head_y,
         (right_x - elapsed_w - text_x).max(s(40.0)),
         head_h,
-        s(15.5),
+        s(16.0),
         true,
         COL_TEXT_PRIMARY,
         TextAlign::Left,
     );
 
-    // 3-step glass indicator
+    // 3-step sleek glass pill track
     let gap = s(6.0);
     let seg_w = (inner - gap * 2.0) / 3.0;
     let bar_h = s(4.0);
@@ -449,9 +452,9 @@ fn draw_panel_canvas(
         let sx = pad + idx as f32 * (seg_w + gap);
         let lit = (idx as i32) < view.step;
         let fill = if lit {
-            rgb_argb(245, tone_color)
+            Rgba::hex(tone_color, 0.95)
         } else {
-            argb(36, 255, 255, 255)
+            Rgba::white(0.12)
         };
         canvas.fill_round_rect(sx, layout.step_y, seg_w, bar_h, bar_h * 0.5, fill);
         canvas.draw_text_line(
@@ -479,49 +482,40 @@ fn draw_panel_canvas(
         COL_TEXT_SECONDARY,
     );
 
-    // Primary CTA button
+    // Primary CTA button (Smooth luminous pill, no wireframe)
     if let Some(cta) = layout.items.first() {
         let active = cta.enabled && hover == 0;
         let down = active && pressed == 0;
-        let r = s(8.0);
+        let r = s(10.0);
         if !cta.enabled {
             canvas.fill_round_rect(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, COL_BTN_DISABLED);
         } else if view.button_primary {
             let (top, bot) = if down {
-                (rgb_argb(235, shade_rgb(COL_ACCENT, 0.85)), rgb_argb(242, shade_rgb(COL_ACCENT, 0.72)))
+                (
+                    Rgba::hex(shade_rgb(COL_ACCENT, 0.88), 0.95),
+                    Rgba::hex(shade_rgb(COL_ACCENT, 0.76), 0.96),
+                )
             } else if active {
-                (rgb_argb(246, shade_rgb(COL_ACCENT, 1.12)), rgb_argb(246, shade_rgb(COL_ACCENT, 0.94)))
+                (
+                    Rgba::hex(shade_rgb(COL_ACCENT, 1.08), 0.98),
+                    Rgba::hex(shade_rgb(COL_ACCENT, 0.94), 0.98),
+                )
             } else {
-                (rgb_argb(236, shade_rgb(COL_ACCENT, 1.04)), rgb_argb(240, shade_rgb(COL_ACCENT, 0.86)))
+                (
+                    Rgba::hex(COL_ACCENT, 0.92),
+                    Rgba::hex(shade_rgb(COL_ACCENT, 0.84), 0.94),
+                )
             };
             canvas.fill_round_rect_vgrad(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, top, bot);
-            canvas.stroke_round_rect(
-                cta.rect.x,
-                cta.rect.y,
-                cta.rect.w,
-                cta.rect.h,
-                r,
-                s(1.0).max(1.0),
-                argb(74, 255, 255, 255),
-            );
         } else {
             let fill = if down {
-                COL_BTN_GLASS_PRESS
+                COL_BTN_PRESS
             } else if active {
-                COL_BTN_GLASS_HOVER
+                COL_BTN_HOVER
             } else {
-                COL_BTN_GLASS
+                COL_BTN
             };
             canvas.fill_round_rect(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, fill);
-            canvas.stroke_round_rect(
-                cta.rect.x,
-                cta.rect.y,
-                cta.rect.w,
-                cta.rect.h,
-                r,
-                s(1.0).max(1.0),
-                COL_BTN_GLASS_BORDER,
-            );
         }
         canvas.draw_text_line(
             view.button,
@@ -531,27 +525,22 @@ fn draw_panel_canvas(
             cta.rect.h,
             s(13.0),
             true,
-            if cta.enabled { COL_TEXT_PRIMARY } else { COL_TEXT_DISABLED },
+            if !cta.enabled {
+                COL_TEXT_DISABLED
+            } else if view.button_primary {
+                Rgba::hex(0x0B1022, 0.96)
+            } else {
+                COL_TEXT_PRIMARY
+            },
             TextAlign::Center,
         );
     }
 
-    // Segmented switch tracks (Mic + Auto Clean)
+    // Soft borderless segmented tracks (Mic + Auto Clean)
     for track in [layout.mic_track_box, layout.clean_track_box] {
-        let r = s(8.0);
-        canvas.fill_round_rect(track.x, track.y, track.w, track.h, r, COL_SURFACE_RECESS);
-        canvas.stroke_round_rect(
-            track.x,
-            track.y,
-            track.w,
-            track.h,
-            r,
-            s(1.0).max(1.0),
-            COL_SURFACE_RECESS_BORDER,
-        );
+        canvas.fill_round_rect(track.x, track.y, track.w, track.h, s(10.0), COL_TRACK);
     }
 
-    // Row labels
     canvas.draw_text_line(
         "麦克风",
         layout.mic_label_box.x,
@@ -575,20 +564,10 @@ fn draw_panel_canvas(
         TextAlign::Left,
     );
 
-    // Current default recording device recessed frosted card
+    // Current default recording device soft frosted tile (Smooth card style, zero wireframe!)
     let card = layout.device_card_box;
-    let card_r = s(8.0);
-    canvas.fill_round_rect(card.x, card.y, card.w, card.h, card_r, COL_SURFACE_CARD);
-    canvas.stroke_round_rect(
-        card.x,
-        card.y,
-        card.w,
-        card.h,
-        card_r,
-        s(1.0).max(1.0),
-        COL_SURFACE_CARD_BORDER,
-    );
-    let dev_pad_x = s(11.0);
+    canvas.fill_round_rect(card.x, card.y, card.w, card.h, s(12.0), COL_CARD);
+    let dev_pad_x = s(13.0);
     canvas.draw_text_line(
         "当前默认录音设备",
         card.x + dev_pad_x,
@@ -612,7 +591,7 @@ fn draw_panel_canvas(
     );
 
     // Segments & footer buttons
-    let inset = s(2.5);
+    let inset = s(3.0);
     for (idx, item) in layout.items.iter().enumerate().skip(1) {
         let is_hover = item.enabled && hover == idx as i32;
         let is_down = is_hover && pressed == idx as i32;
@@ -621,11 +600,17 @@ fn draw_panel_canvas(
             let by = item.rect.y + inset;
             let bw = item.rect.w - inset * 2.0;
             let bh = item.rect.h - inset * 2.0;
-            let r = s(6.0);
+            let r = s(7.5);
             let on = segment_active(item.name, model);
             if on {
-                canvas.fill_round_rect_vgrad(bx, by, bw, bh, r, COL_SEG_ACTIVE_TOP, COL_SEG_ACTIVE_BOT);
-                canvas.stroke_round_rect(bx, by, bw, bh, r, s(1.0).max(1.0), COL_SEG_ACTIVE_BORDER);
+                canvas.fill_round_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    r,
+                    if is_hover { COL_RAISED_HOVER } else { COL_RAISED },
+                );
             } else if is_hover {
                 canvas.fill_round_rect(
                     bx,
@@ -633,7 +618,7 @@ fn draw_panel_canvas(
                     bw,
                     bh,
                     r,
-                    if is_down { argb(18, 255, 255, 255) } else { argb(26, 255, 255, 255) },
+                    if is_down { Rgba::white(0.05) } else { Rgba::white(0.08) },
                 );
             }
             let label = match item.name {
@@ -652,15 +637,14 @@ fn draw_panel_canvas(
             };
             canvas.draw_text_line(label, bx, by, bw, bh, s(12.0), on, color, TextAlign::Center);
         } else {
-            // Footer buttons
             if is_hover {
                 canvas.fill_round_rect(
                     item.rect.x,
                     item.rect.y,
                     item.rect.w,
                     item.rect.h,
-                    s(6.0),
-                    if is_down { COL_BTN_GLASS_PRESS } else { COL_BTN_GLASS },
+                    s(8.0),
+                    if is_down { COL_BTN_PRESS } else { COL_BTN },
                 );
             }
             let label = match item.name {
@@ -688,7 +672,7 @@ fn draw_panel_canvas(
         }
     }
 
-    // Hairline glass divider above footer
+    // Whisper-thin divider above footer
     canvas.draw_line(
         pad,
         layout.divider_y,
@@ -714,7 +698,6 @@ struct PanelState {
     x: i32,
     edge: i32,
     grow_up: bool,
-    rounded: bool,
     hover: i32,
     pressed: i32,
     tracking_leave: bool,
@@ -728,6 +711,12 @@ static TOAST_HWND: Mutex<isize> = Mutex::new(0);
 static REC_STATE: Mutex<Option<RecState>> = Mutex::new(None);
 static REC_HWND: Mutex<isize> = Mutex::new(0);
 static PREVIEW_RESULT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+thread_local! {
+    static PANEL_SURFACE: RefCell<Option<GlassSurface>> = const { RefCell::new(None) };
+    static REC_SURFACE: RefCell<Option<GlassSurface>> = const { RefCell::new(None) };
+    static TOAST_SURFACE: RefCell<Option<GlassSurface>> = const { RefCell::new(None) };
+}
 
 pub struct PanelWindow {
     pub hwnd: HWND,
@@ -762,24 +751,24 @@ impl PanelWindow {
             x,
             edge,
             grow_up,
-            rounded: true,
             hover: -1,
             pressed: -1,
             tracking_leave: false,
             tick_count: 0,
         });
 
+        let pad = layout.shadow_pad;
         let class_name = wide(PANEL_CLASS);
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(class_name.as_ptr()),
                 w!("录音豆麦克风"),
                 WS_POPUP,
-                x,
-                y,
-                layout.width,
-                layout.height,
+                x - pad,
+                y - pad,
+                layout.width + pad * 2,
+                layout.height + pad * 2,
                 tray,
                 None,
                 GetModuleHandleW(None).unwrap_or_default(),
@@ -787,14 +776,17 @@ impl PanelWindow {
             )
             .unwrap_or_default();
             *PANEL_HWND.lock().unwrap() = hwnd.0 as isize;
-            let report = apply_glass(hwnd);
-            if let Some(st) = PANEL_STATE.lock().unwrap().as_mut() {
-                st.rounded = report.rounded;
+            if let Ok(surf) =
+                GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+            {
+                let report = surf.report();
+                crate::win::tray::log_line(&format!(
+                    "panel composition glass live={} radius={:.1} dpi={}",
+                    report.live_backdrop, report.corner_radius, dpi
+                ));
+                PANEL_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
             }
-            crate::win::tray::log_line(&format!(
-                "panel glass backdrop={} frame={} rounded={} dpi={}",
-                report.system_backdrop, report.frame_extended, report.rounded, dpi
-            ));
+            paint_panel_surface();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
                 hwnd,
@@ -807,7 +799,6 @@ impl PanelWindow {
             );
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(hwnd);
-            let _ = InvalidateRect(hwnd, None, false);
             install_panel_hook();
             let _ = SetTimer(hwnd, TIMER_PANEL_TICK, 500, None);
             let _ = PostMessageW(hwnd, WM_ENABLE_DISMISS, WPARAM(0), LPARAM(0));
@@ -826,6 +817,7 @@ impl PanelWindow {
                 DispatchMessageW(&msg);
             }
             remove_panel_hook();
+            PANEL_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *PANEL_HWND.lock().unwrap() = 0;
             let cmd = PANEL_STATE
                 .lock()
@@ -855,9 +847,15 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn mouse_xy(lparam: LPARAM) -> (f32, f32) {
-    let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+fn mouse_xy_inset(lparam: LPARAM, shadow_pad: i32) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 - shadow_pad as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 - shadow_pad as f32;
+    (x, y)
+}
+
+fn screen_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
 }
 
@@ -889,30 +887,21 @@ fn panel_item_at(layout: &PanelLayout, x: f32, y: f32) -> i32 {
     -1
 }
 
-fn paint_panel_to_hdc(hwnd: HWND) {
-    let snapshot = PANEL_STATE.lock().unwrap().as_ref().map(|st| {
-        (
-            st.model.clone(),
-            st.layout.clone(),
-            st.hover,
-            st.pressed,
-            st.rounded,
-        )
-    });
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if let Some((model, layout, hover, pressed, rounded)) = snapshot {
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let w = (client.right - client.left).max(layout.width);
-            let h = (client.bottom - client.top).max(layout.height);
-            if let Some(mut canvas) = GlassCanvas::new(w, h) {
-                draw_panel_canvas(&mut canvas, &layout, &model, hover, pressed, rounded);
-                canvas.present(hdc);
+fn paint_panel_surface() {
+    let snapshot = PANEL_STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|st| (st.model.clone(), st.layout.clone(), st.hover, st.pressed));
+    if let Some((model, layout, hover, pressed)) = snapshot {
+        PANEL_SURFACE.with(|slot| {
+            if let Some(surf) = slot.borrow_mut().as_mut() {
+                let _ = surf.resize(layout.width, layout.height, layout.shadow_pad, layout.radius);
+                let _ = surf.paint(|canvas| {
+                    draw_panel_canvas(canvas, &layout, &model, hover, pressed);
+                });
             }
-        }
-        let _ = EndPaint(hwnd, &ps);
+        });
     }
 }
 
@@ -931,13 +920,21 @@ fn sync_panel_model(hwnd: HWND, poll_mics: bool) {
                 if next != panel.model {
                     panel.model = next;
                     let new_layout = compute_panel_layout(&panel.model, panel.layout.dpi);
-                    if new_layout.height != panel.layout.height || new_layout.width != panel.layout.width {
+                    if new_layout.height != panel.layout.height
+                        || new_layout.width != panel.layout.width
+                    {
                         let new_y = if panel.grow_up {
                             panel.edge - new_layout.height
                         } else {
                             panel.edge
                         };
-                        resize_to = Some((panel.x, new_y, new_layout.width, new_layout.height));
+                        let pad = new_layout.shadow_pad;
+                        resize_to = Some((
+                            panel.x - pad,
+                            new_y - pad,
+                            new_layout.width + pad * 2,
+                            new_layout.height + pad * 2,
+                        ));
                     }
                     panel.layout = new_layout;
                     need_redraw = true;
@@ -949,9 +946,9 @@ fn sync_panel_model(hwnd: HWND, poll_mics: bool) {
         if let Some((x, y, w, h)) = resize_to {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        if need_redraw {
-            let _ = InvalidateRect(hwnd, None, false);
-        }
+    }
+    if need_redraw {
+        paint_panel_surface();
     }
 }
 
@@ -1032,15 +1029,38 @@ unsafe extern "system" fn panel_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
+        WM_NCHITTEST => {
+            let (sx, sy) = screen_xy(lparam);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let pad = PANEL_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|p| p.layout.shadow_pad)
+                .unwrap_or(0);
+            if sx >= wr.left + pad
+                && sx < wr.right - pad
+                && sy >= wr.top + pad
+                && sy < wr.bottom - pad
+            {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
         WM_PAINT => {
-            paint_panel_to_hdc(hwnd);
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            paint_panel_surface();
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let (x, y) = mouse_xy(lparam);
             let mut changed = false;
             let mut start_track = false;
             if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                let (x, y) = mouse_xy_inset(lparam, panel.layout.shadow_pad);
                 let idx = panel_item_at(&panel.layout, x, y);
                 if idx != panel.hover {
                     panel.hover = idx;
@@ -1061,7 +1081,7 @@ unsafe extern "system" fn panel_proc(
                 let _ = TrackMouseEvent(&mut tme);
             }
             if changed {
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_panel_surface();
             }
             LRESULT(0)
         }
@@ -1071,24 +1091,24 @@ unsafe extern "system" fn panel_proc(
                 panel.hover = -1;
                 panel.pressed = -1;
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_panel_surface();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = mouse_xy(lparam);
             if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                let (x, y) = mouse_xy_inset(lparam, panel.layout.shadow_pad);
                 let idx = panel_item_at(&panel.layout, x, y);
                 panel.pressed = idx;
                 panel.hover = idx;
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_panel_surface();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = mouse_xy(lparam);
             let hit = {
                 let mut guard = PANEL_STATE.lock().unwrap();
                 if let Some(panel) = guard.as_mut() {
+                    let (x, y) = mouse_xy_inset(lparam, panel.layout.shadow_pad);
                     let idx = panel_item_at(&panel.layout, x, y);
                     let was = panel.pressed;
                     panel.pressed = -1;
@@ -1101,7 +1121,7 @@ unsafe extern "system" fn panel_proc(
                     None
                 }
             };
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_panel_surface();
             if let Some(idx) = hit {
                 activate_panel_item(hwnd, idx);
             }
@@ -1114,7 +1134,6 @@ unsafe extern "system" fn panel_proc(
                 return LRESULT(0);
             }
             if matches!(key, 0x26 | 0x28 | 0x09) {
-                // VK_UP, VK_DOWN, VK_TAB
                 let step: isize = if key == 0x26 { -1 } else { 1 };
                 if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
                     let enabled: Vec<i32> = panel
@@ -1126,8 +1145,11 @@ unsafe extern "system" fn panel_proc(
                         .map(|(i, _)| i as i32)
                         .collect();
                     if !enabled.is_empty() {
-                        panel.hover = if let Some(pos) = enabled.iter().position(|&i| i == panel.hover) {
-                            let next = (pos as isize + step).rem_euclid(enabled.len() as isize) as usize;
+                        panel.hover = if let Some(pos) =
+                            enabled.iter().position(|&i| i == panel.hover)
+                        {
+                            let next =
+                                (pos as isize + step).rem_euclid(enabled.len() as isize) as usize;
                             enabled[next]
                         } else if step > 0 {
                             enabled[0]
@@ -1136,11 +1158,16 @@ unsafe extern "system" fn panel_proc(
                         };
                     }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_panel_surface();
                 return LRESULT(0);
             }
             if matches!(key, 0x0D | 0x20) {
-                let idx = PANEL_STATE.lock().unwrap().as_ref().map(|p| p.hover).unwrap_or(-1);
+                let idx = PANEL_STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.hover)
+                    .unwrap_or(-1);
                 if idx >= 0 {
                     activate_panel_item(hwnd, idx);
                 }
@@ -1149,7 +1176,6 @@ unsafe extern "system" fn panel_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            // Poll default recording device every 1000ms (2 ticks); refresh elapsed every 500ms.
             let poll_mics = {
                 let mut guard = PANEL_STATE.lock().unwrap();
                 if let Some(panel) = guard.as_mut() {
@@ -1194,6 +1220,7 @@ unsafe extern "system" fn panel_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_PANEL_TICK);
             remove_panel_hook();
+            PANEL_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *PANEL_HWND.lock().unwrap() = 0;
             let tray_class = wide(crate::tray_instance::WINDOW_CLASS);
             if let Ok(tray) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
@@ -1307,14 +1334,25 @@ unsafe extern "system" fn panel_mouse_hook(code: i32, wparam: WPARAM, lparam: LP
             let hwnd = HWND(hwnd_value as *mut _);
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
-            let anchor = PANEL_STATE.lock().unwrap().as_ref().and_then(|panel| panel.anchor);
+            let (pad, anchor) = {
+                let guard = PANEL_STATE.lock().unwrap();
+                let pad = guard.as_ref().map(|p| p.layout.shadow_pad).unwrap_or(0);
+                let anchor = guard.as_ref().and_then(|p| p.anchor);
+                (pad, anchor)
+            };
+            let body_rect = RECT {
+                left: rect.left + pad,
+                top: rect.top + pad,
+                right: rect.right - pad,
+                bottom: rect.bottom - pad,
+            };
             let inside = |area: RECT| {
                 info.pt.x >= area.left
                     && info.pt.x < area.right
                     && info.pt.y >= area.top
                     && info.pt.y < area.bottom
             };
-            if !inside(rect) && !anchor.map(inside).unwrap_or(false) {
+            if !inside(body_rect) && !anchor.map(inside).unwrap_or(false) {
                 let _ = PostMessageW(hwnd, WM_CLICKED_OUTSIDE, WPARAM(0), LPARAM(0));
             }
         }
@@ -1323,7 +1361,7 @@ unsafe extern "system" fn panel_mouse_hook(code: i32, wparam: WPARAM, lparam: LP
 }
 
 // ============================================================================
-// Frameless Dark Frosted Glass Recordings Window (Option A)
+// Frameless Dark Frosted Glass Recordings Window (Option A, Smooth Tonal Style)
 // ============================================================================
 
 struct RecState {
@@ -1338,7 +1376,6 @@ struct RecState {
     preview: Option<PreviewSnapshot>,
     scroll: usize,
     dpi: u32,
-    rounded: bool,
     hover_item: i32,
     pressed_item: i32,
     hover_row: i32,
@@ -1352,6 +1389,8 @@ struct RecState {
 struct RecLayout {
     width: i32,
     height: i32,
+    shadow_pad: i32,
+    radius: f32,
     dpi: u32,
     pad: f32,
     header_h: f32,
@@ -1369,9 +1408,11 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     let s = |v: f32| scale(v, dpi);
     let width = scale_i(REC_DIP_W, dpi);
     let height = scale_i(REC_DIP_H, dpi);
-    let pad = s(16.0);
+    let shadow_pad = scale_i(SHADOW_DIP, dpi);
+    let radius = s(PANEL_RADIUS_DIP);
+    let pad = s(20.0);
     let right = width as f32 - pad;
-    let header_h = s(46.0);
+    let header_h = s(52.0);
 
     let preview = state.preview.as_ref().filter(|p| p.active);
     let idle = can_manage(state.bridging, state.busy, preview.is_some());
@@ -1380,10 +1421,10 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
 
     // Custom frameless window controls (top-right): Refresh pill, Minimize (—), Close (×)
     let win_btn_s = s(28.0);
-    let btn_y = s(11.0);
+    let btn_y = s(14.0);
     let close_x = right - win_btn_s;
     let min_x = close_x - s(6.0) - win_btn_s;
-    let refresh_w = s(58.0);
+    let refresh_w = s(56.0);
     let refresh_x = min_x - s(8.0) - refresh_w;
 
     items.push(HitItem {
@@ -1419,17 +1460,17 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
 
     // Bottom buttons: Delete All + Toolbar row
     let bottom = height as f32 - pad;
-    let clean_h = s(34.0);
-    let tool_h = s(30.0);
+    let clean_h = s(36.0);
+    let tool_h = s(32.0);
     let clean_y = bottom - clean_h;
     let tools_y = clean_y - s(10.0) - tool_h;
 
     let selectable_count = state.rows.iter().filter(|r| !r.open).count();
     let has_mic = state.rows.iter().any(|r| !r.open && r.mic);
 
-    let sel_all_w = s(52.0);
-    let sel_mic_w = s(104.0);
-    let del_sel_w = s(112.0);
+    let sel_all_w = s(54.0);
+    let sel_mic_w = s(106.0);
+    let del_sel_w = s(114.0);
     items.push(HitItem {
         name: "select_all",
         rect: BoxF {
@@ -1472,12 +1513,8 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     });
 
     // Preview deck or hint strip
-        let mut buf_h = s(54.0);
-        if preview.is_some() {
-            buf_h = s(100.0);
-        }
-        let band_h = buf_h;
-    let band_y = tools_y - s(10.0) - band_h;
+    let band_h = s(if preview.is_some() { 102.0 } else { 54.0 });
+    let band_y = tools_y - s(12.0) - band_h;
     let preview_box = BoxF {
         x: pad,
         y: band_y,
@@ -1488,8 +1525,8 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     if preview.is_some() {
         let bw = s(68.0);
         let bh = s(28.0);
-        let by = band_y + band_h - bh - s(8.0);
-        let bx = pad + s(10.0);
+        let by = band_y + band_h - bh - s(10.0);
+        let bx = pad + s(12.0);
         items.push(HitItem {
             name: "pause",
             rect: BoxF {
@@ -1514,20 +1551,26 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
 
     let summary_y = header_h + s(2.0);
     let list_top = summary_y + s(24.0);
-    let list_bottom = band_y - s(10.0);
+    let list_bottom = band_y - s(12.0);
     let list_box = BoxF {
         x: pad,
         y: list_top,
         w: right - pad,
         h: (list_bottom - list_top).max(s(80.0)),
     };
-    let row_h = s(36.0);
-    let visible = (((list_box.h - s(8.0)) / row_h).floor() as usize).clamp(1, VISIBLE_ROWS + 2);
+    let row_h = s(37.0);
+    let visible = (((list_box.h - s(10.0)) / row_h).floor() as usize).clamp(1, VISIBLE_ROWS + 2);
 
     let mut plays = Vec::new();
     if preview.is_none() {
-        let y0 = list_box.y + s(4.0);
-        for (offset, row) in state.rows.iter().skip(state.scroll).take(visible).enumerate() {
+        let y0 = list_box.y + s(5.0);
+        for (offset, row) in state
+            .rows
+            .iter()
+            .skip(state.scroll)
+            .take(visible)
+            .enumerate()
+        {
             if row.open {
                 continue;
             }
@@ -1554,6 +1597,8 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     RecLayout {
         width,
         height,
+        shadow_pad,
+        radius,
         dpi,
         pad,
         header_h,
@@ -1578,11 +1623,11 @@ fn rec_item_at(layout: &RecLayout, x: f32, y: f32) -> i32 {
 
 fn rec_row_at(layout: &RecLayout, scroll: usize, x: f32, y: f32) -> i32 {
     let s = |v: f32| scale(v, layout.dpi);
-    let top = layout.list_box.y + s(4.0);
+    let top = layout.list_box.y + s(5.0);
     if x < layout.list_box.x
         || x >= layout.list_box.x + layout.list_box.w
         || y < top
-        || y >= layout.list_box.y + layout.list_box.h - s(4.0)
+        || y >= layout.list_box.y + layout.list_box.h - s(5.0)
     {
         return -1;
     }
@@ -1603,7 +1648,7 @@ fn rec_hit_row(layout: &RecLayout, scroll: usize, x: f32, y: f32) -> (&'static s
             return ("play", idx);
         }
     }
-    let cb_right = layout.list_box.x + scale(40.0, layout.dpi);
+    let cb_right = layout.list_box.x + scale(42.0, layout.dpi);
     if x < cb_right {
         ("checkbox", idx)
     } else {
@@ -1611,43 +1656,35 @@ fn rec_hit_row(layout: &RecLayout, scroll: usize, x: f32, y: f32) -> (&'static s
     }
 }
 
-fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &RecLayout) {
+fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &RecLayout) {
     let dpi = layout.dpi;
     let s = |v: f32| scale(v, dpi);
     let pad = layout.pad;
     let preview = state.preview.as_ref().filter(|p| p.active);
-    let paused = preview.map(|p| p.paused || p.phase == "paused").unwrap_or(false);
+    let paused = preview
+        .map(|p| p.paused || p.phase == "paused")
+        .unwrap_or(false);
     let idle = can_manage(state.bridging, state.busy, preview.is_some());
 
-    canvas.paint_glass_shell(dpi, state.rounded);
+    canvas.paint_top_sheen(dpi);
 
-    // Frameless custom header bar (draggable)
-    canvas.draw_bean_badge(pad, s(11.0), s(24.0), if state.bridging { "run" } else { "idle" });
+    // Frameless custom header bar
+    canvas.draw_bean_badge(pad, s(15.0), s(24.0), if state.bridging { "run" } else { "idle" });
     canvas.draw_text_line(
         "豆里的录音",
         pad + s(32.0),
-        s(10.0),
-        s(120.0),
+        s(14.0),
+        s(130.0),
         s(26.0),
-        s(15.5),
+        s(16.0),
         true,
         COL_TEXT_PRIMARY,
         TextAlign::Left,
     );
 
-    // Subtle header hairline
-    canvas.draw_line(
-        pad,
-        layout.header_h,
-        layout.width as f32 - pad,
-        layout.header_h,
-        s(1.0).max(1.0),
-        argb(20, 255, 255, 255),
-    );
-
-    // Summary status line
+    // Summary line
     let summary_color = if state.bridging {
-        rgb_argb(245, tone_rgb("connect"))
+        Rgba::hex(tone_rgb("connect"), 0.96)
     } else {
         COL_TEXT_SECONDARY
     };
@@ -1663,11 +1700,9 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
         TextAlign::Left,
     );
 
-    // Recessed dark glass list box
+    // Soft borderless frosted list tile (Smooth tonal style, zero heavy dark box!)
     let lb = layout.list_box;
-    let lb_r = s(10.0);
-    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, lb_r, COL_SURFACE_RECESS);
-    canvas.stroke_round_rect(lb.x, lb.y, lb.w, lb.h, lb_r, s(1.0).max(1.0), COL_SURFACE_RECESS_BORDER);
+    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), COL_CARD);
 
     let shown: Vec<&RecordingRow> = state
         .rows
@@ -1696,7 +1731,7 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
             TextAlign::Center,
         );
     } else {
-        let y0 = lb.y + s(4.0);
+        let y0 = lb.y + s(5.0);
         let cb_size = s(16.0);
         let has_scroll = state.rows.len() > layout.visible;
         let right_edge = lb.x + lb.w - s(if has_scroll { 16.0 } else { 12.0 });
@@ -1709,56 +1744,56 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
 
             if playing {
                 canvas.fill_round_rect(
-                    lb.x + s(5.0),
+                    lb.x + s(6.0),
                     ry + s(2.0),
-                    lb.w - s(if has_scroll { 15.0 } else { 10.0 }),
+                    lb.w - s(if has_scroll { 16.0 } else { 12.0 }),
                     layout.row_h - s(4.0),
-                    s(6.0),
-                    rgb_argb(38, COL_ACCENT),
+                    s(8.0),
+                    Rgba::hex(COL_ACCENT, 0.18),
                 );
                 canvas.fill_round_rect(
-                    lb.x + s(6.0),
-                    ry + s(8.0),
+                    lb.x + s(8.0),
+                    ry + s(9.0),
                     s(3.0),
-                    layout.row_h - s(16.0),
+                    layout.row_h - s(18.0),
                     s(1.5),
-                    rgb_argb(255, COL_ACCENT),
+                    Rgba::hex(COL_ACCENT, 1.0),
                 );
             } else if hovered {
                 canvas.fill_round_rect(
-                    lb.x + s(5.0),
+                    lb.x + s(6.0),
                     ry + s(2.0),
-                    lb.w - s(if has_scroll { 15.0 } else { 10.0 }),
+                    lb.w - s(if has_scroll { 16.0 } else { 12.0 }),
                     layout.row_h - s(4.0),
-                    s(6.0),
-                    argb(22, 255, 255, 255),
+                    s(8.0),
+                    Rgba::white(0.07),
                 );
             }
 
             // Checkbox
-            let cbx = lb.x + s(14.0);
+            let cbx = lb.x + s(15.0);
             let cby = ry + (layout.row_h - cb_size) * 0.5;
             if row.open {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), argb(26, 255, 255, 255));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.08));
             } else if state.checked.contains(&row.file_id) {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), rgb_argb(245, COL_ACCENT));
-                canvas.draw_checkmark(cbx, cby, cb_size, argb(255, 255, 255, 255));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::hex(COL_ACCENT, 0.96));
+                canvas.draw_checkmark(cbx, cby, cb_size, Rgba::hex(0x0B1022, 0.96));
             } else {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), argb(18, 255, 255, 255));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.07));
                 canvas.stroke_round_rect(
                     cbx,
                     cby,
                     cb_size,
                     cb_size,
-                    s(4.0),
-                    s(1.2).max(1.0),
-                    argb(110, 200, 210, 230),
+                    s(5.0),
+                    s(1.15).max(1.0),
+                    Rgba::white(0.32),
                 );
             }
 
             // Timestamp & duration
-            let text_x = lb.x + s(40.0);
-            let when_w = s(106.0);
+            let text_x = lb.x + s(42.0);
+            let when_w = s(108.0);
             canvas.draw_text_line(
                 &row.when,
                 text_x,
@@ -1782,28 +1817,17 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                 TextAlign::Left,
             );
 
-            // Play pill button
+            // Play pill button (borderless frosted pill)
             if let Some((_, pbox, penabled)) = layout.plays.iter().find(|(i, _, _)| *i == abs_idx) {
                 let phover = *penabled && state.hover_play == abs_idx as i32;
                 let fill = if !*penabled {
                     COL_BTN_DISABLED
                 } else if phover {
-                    COL_BTN_GLASS_HOVER
+                    COL_BTN_HOVER
                 } else {
-                    COL_BTN_GLASS
+                    COL_BTN
                 };
-                canvas.fill_round_rect(pbox.x, pbox.y, pbox.w, pbox.h, s(6.0), fill);
-                if *penabled {
-                    canvas.stroke_round_rect(
-                        pbox.x,
-                        pbox.y,
-                        pbox.w,
-                        pbox.h,
-                        s(6.0),
-                        s(1.0).max(1.0),
-                        COL_BTN_GLASS_BORDER,
-                    );
-                }
+                canvas.fill_round_rect(pbox.x, pbox.y, pbox.w, pbox.h, s(7.0), fill);
                 canvas.draw_text_line(
                     "播放",
                     pbox.x,
@@ -1812,51 +1836,54 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                     pbox.h,
                     s(11.0),
                     false,
-                    if *penabled { COL_TEXT_PRIMARY } else { COL_TEXT_DISABLED },
+                    if *penabled {
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_DISABLED
+                    },
                     TextAlign::Center,
                 );
             }
 
-            // Status tags (麦克风 / 正在录)
+            // Status pills (soft glowing emerald / amber)
             if row.mic || row.open {
                 let tag_w = s(if row.mic { 46.0 } else { 48.0 });
                 let tag_h = s(20.0);
                 let tag_x = right_edge - tag_w;
                 let tag_y = ry + (layout.row_h - tag_h) * 0.5;
-                let (bg, border, text_col, label) = if row.mic {
-                    (
-                        rgb_argb(66, tone_rgb("run")),
-                        rgb_argb(148, tone_rgb("run")),
-                        argb(255, 166, 244, 194),
-                        "麦克风",
-                    )
+                let (bg, text_col, label) = if row.mic {
+                    (Rgba::hex(0x4ADE80, 0.20), Rgba::hex(0x86EFAC, 1.0), "麦克风")
                 } else {
-                    (
-                        rgb_argb(72, tone_rgb("connect")),
-                        rgb_argb(156, tone_rgb("connect")),
-                        argb(255, 255, 224, 152),
-                        "正在录",
-                    )
+                    (Rgba::hex(0xFBBF24, 0.22), Rgba::hex(0xFDE68A, 1.0), "正在录")
                 };
                 canvas.fill_round_rect(tag_x, tag_y, tag_w, tag_h, tag_h * 0.5, bg);
-                canvas.stroke_round_rect(tag_x, tag_y, tag_w, tag_h, tag_h * 0.5, s(1.0).max(1.0), border);
-                canvas.draw_text_line(label, tag_x, tag_y, tag_w, tag_h, s(10.5), true, text_col, TextAlign::Center);
+                canvas.draw_text_line(
+                    label,
+                    tag_x,
+                    tag_y,
+                    tag_w,
+                    tag_h,
+                    s(10.5),
+                    true,
+                    text_col,
+                    TextAlign::Center,
+                );
             }
         }
 
         // Slim frosted scrollbar thumb
         if has_scroll {
-            let track_h = lb.h - s(12.0);
+            let track_h = lb.h - s(14.0);
             let thumb_h = (track_h * layout.visible as f32 / state.rows.len() as f32).max(s(24.0));
             let span = (state.rows.len() - layout.visible).max(1) as f32;
-            let thumb_y = lb.y + s(6.0) + (track_h - thumb_h) * state.scroll as f32 / span;
+            let thumb_y = lb.y + s(7.0) + (track_h - thumb_h) * state.scroll as f32 / span;
             canvas.fill_round_rect(
                 lb.x + lb.w - s(7.0),
                 thumb_y,
                 s(3.5),
                 thumb_h,
                 s(1.75),
-                argb(96, 210, 220, 240),
+                Rgba::white(0.32),
             );
         }
     }
@@ -1864,14 +1891,13 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
     // Preview deck or hint strip
     let pb = layout.preview_box;
     if let Some(snap) = preview {
-        canvas.fill_round_rect(pb.x, pb.y, pb.w, pb.h, s(10.0), COL_SURFACE_CARD);
-        canvas.stroke_round_rect(pb.x, pb.y, pb.w, pb.h, s(10.0), s(1.0).max(1.0), COL_SURFACE_CARD_BORDER);
+        canvas.fill_round_rect(pb.x, pb.y, pb.w, pb.h, s(12.0), COL_CARD);
 
-        let bar_x = pb.x + s(10.0);
-        let bar_y = pb.y + s(10.0);
-        let bar_w = pb.w - s(20.0);
+        let bar_x = pb.x + s(12.0);
+        let bar_y = pb.y + s(12.0);
+        let bar_w = pb.w - s(24.0);
         let bar_h = s(6.0);
-        canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, argb(40, 255, 255, 255));
+        canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, Rgba::white(0.14));
         let fill_w = (bar_w * snap.transfer.clamp(0.0, 1.0) as f32).round();
         if fill_w > 0.0 {
             canvas.fill_round_rect(
@@ -1880,7 +1906,7 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                 fill_w.max(bar_h),
                 bar_h,
                 bar_h * 0.5,
-                rgb_argb(245, COL_ACCENT),
+                Rgba::hex(COL_ACCENT, 0.96),
             );
         }
         if snap.duration_ms > 0 {
@@ -1892,13 +1918,13 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                 s(2.5),
                 bar_h + s(3.0),
                 s(1.25),
-                argb(255, 255, 255, 255),
+                Rgba::white(1.0),
             );
         }
         canvas.draw_text_line(
             &preview_status(snap),
             bar_x,
-            bar_y + bar_h + s(6.0),
+            bar_y + bar_h + s(7.0),
             bar_w,
             s(17.0),
             s(12.0),
@@ -1909,7 +1935,7 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
         canvas.draw_text_line(
             preview_pace(),
             bar_x,
-            bar_y + bar_h + s(24.0),
+            bar_y + bar_h + s(25.0),
             bar_w,
             s(15.0),
             s(10.5),
@@ -1928,30 +1954,50 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
         } else {
             COL_TEXT_SECONDARY
         };
-        let lines = canvas.wrap_lines(&note, s(11.5), false, pb.w);
-        let max_lines = lines.into_iter().take(3).collect::<Vec<_>>();
-        canvas.draw_wrapped_lines(&max_lines, pb.x, pb.y + s(3.0), pb.w, s(16.5), s(11.5), false, note_col);
+        let lines = wrap_text_px(&note, s(11.5), false, pb.w);
+        let max_lines: Vec<String> = lines.into_iter().take(3).collect();
+        canvas.draw_wrapped_lines(
+            &max_lines,
+            pb.x,
+            pb.y + s(3.0),
+            pb.w,
+            s(16.5),
+            s(11.5),
+            false,
+            note_col,
+        );
     }
 
-    // All buttons in layout.items
+    // All buttons in layout.items (Smooth borderless glass pills)
     for (idx, item) in layout.items.iter().enumerate() {
         let active = item.enabled && state.hover_item == idx as i32;
         let down = active && state.pressed_item == idx as i32;
-        let r = s(8.0);
+        let r = s(10.0);
         match item.name {
             "close" => {
                 if active {
                     let fill = if down {
-                        rgb_argb(230, shade_rgb(COL_DANGER, 0.82))
+                        Rgba::hex(shade_rgb(COL_DANGER, 0.85), 0.90)
                     } else {
-                        rgb_argb(210, COL_DANGER)
+                        Rgba::hex(COL_DANGER, 0.78)
                     };
-                    canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, s(7.0), fill);
+                    canvas.fill_round_rect(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        s(8.0),
+                        fill,
+                    );
                 }
                 let cx = item.rect.x + item.rect.w * 0.5;
                 let cy = item.rect.y + item.rect.h * 0.5;
                 let d = s(4.5);
-                let col = if active { COL_TEXT_PRIMARY } else { COL_TEXT_SECONDARY };
+                let col = if active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                };
                 canvas.draw_line(cx - d, cy - d, cx + d, cy + d, s(1.4).max(1.2), col);
                 canvas.draw_line(cx + d, cy - d, cx - d, cy + d, s(1.4).max(1.2), col);
             }
@@ -1962,37 +2008,39 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
-                        s(7.0),
-                        if down { COL_BTN_GLASS_PRESS } else { COL_BTN_GLASS_HOVER },
+                        s(8.0),
+                        if down { COL_BTN_PRESS } else { COL_BTN_HOVER },
                     );
                 }
                 let cx = item.rect.x + item.rect.w * 0.5;
                 let cy = item.rect.y + item.rect.h * 0.5;
                 let d = s(5.0);
-                let col = if active { COL_TEXT_PRIMARY } else { COL_TEXT_SECONDARY };
+                let col = if active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                };
                 canvas.draw_line(cx - d, cy, cx + d, cy, s(1.4).max(1.2), col);
             }
             "delete_all" => {
                 if item.enabled {
-                    let (top, bot) = if down {
-                        (rgb_argb(220, shade_rgb(COL_DANGER, 0.82)), rgb_argb(230, shade_rgb(COL_DANGER, 0.72)))
+                    let fill = if down {
+                        Rgba::hex(shade_rgb(COL_DANGER, 0.86), 0.90)
                     } else if active {
-                        (rgb_argb(235, shade_rgb(COL_DANGER, 1.08)), rgb_argb(235, shade_rgb(COL_DANGER, 0.90)))
+                        Rgba::hex(shade_rgb(COL_DANGER, 1.06), 0.92)
                     } else {
-                        (rgb_argb(206, COL_DANGER), rgb_argb(216, shade_rgb(COL_DANGER, 0.84)))
+                        Rgba::hex(COL_DANGER, 0.82)
                     };
-                    canvas.fill_round_rect_vgrad(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, top, bot);
-                    canvas.stroke_round_rect(
+                    canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, fill);
+                } else {
+                    canvas.fill_round_rect(
                         item.rect.x,
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
                         r,
-                        s(1.0).max(1.0),
-                        argb(66, 255, 255, 255),
+                        COL_BTN_DISABLED,
                     );
-                } else {
-                    canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, COL_BTN_DISABLED);
                 }
                 canvas.draw_text_line(
                     "一键清理全部录音",
@@ -2002,34 +2050,57 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                     item.rect.h,
                     s(12.5),
                     true,
-                    if item.enabled { COL_TEXT_PRIMARY } else { COL_TEXT_DISABLED },
+                    if item.enabled {
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_DISABLED
+                    },
                     TextAlign::Center,
                 );
             }
             "delete" | "pause" => {
                 if item.enabled {
                     let (top, bot) = if down {
-                        (rgb_argb(230, shade_rgb(COL_ACCENT, 0.84)), rgb_argb(236, shade_rgb(COL_ACCENT, 0.74)))
+                        (
+                            Rgba::hex(shade_rgb(COL_ACCENT, 0.88), 0.95),
+                            Rgba::hex(shade_rgb(COL_ACCENT, 0.76), 0.96),
+                        )
                     } else if active {
-                        (rgb_argb(244, shade_rgb(COL_ACCENT, 1.10)), rgb_argb(244, shade_rgb(COL_ACCENT, 0.92)))
+                        (
+                            Rgba::hex(shade_rgb(COL_ACCENT, 1.08), 0.98),
+                            Rgba::hex(shade_rgb(COL_ACCENT, 0.94), 0.98),
+                        )
                     } else {
-                        (rgb_argb(228, COL_ACCENT), rgb_argb(234, shade_rgb(COL_ACCENT, 0.86)))
+                        (
+                            Rgba::hex(COL_ACCENT, 0.92),
+                            Rgba::hex(shade_rgb(COL_ACCENT, 0.84), 0.94),
+                        )
                     };
-                    canvas.fill_round_rect_vgrad(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, top, bot);
-                    canvas.stroke_round_rect(
+                    canvas.fill_round_rect_vgrad(
                         item.rect.x,
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
                         r,
-                        s(1.0).max(1.0),
-                        argb(68, 255, 255, 255),
+                        top,
+                        bot,
                     );
                 } else {
-                    canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, COL_BTN_DISABLED);
+                    canvas.fill_round_rect(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        r,
+                        COL_BTN_DISABLED,
+                    );
                 }
                 let label = if item.name == "pause" {
-                    if paused { "继续".to_string() } else { "暂停".to_string() }
+                    if paused {
+                        "继续".to_string()
+                    } else {
+                        "暂停".to_string()
+                    }
                 } else if state.checked.is_empty() {
                     "删除所选".to_string()
                 } else {
@@ -2043,7 +2114,11 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                     item.rect.h,
                     s(12.0),
                     item.enabled,
-                    if item.enabled { COL_TEXT_PRIMARY } else { COL_TEXT_DISABLED },
+                    if item.enabled {
+                        Rgba::hex(0x0B1022, 0.96)
+                    } else {
+                        COL_TEXT_DISABLED
+                    },
                     TextAlign::Center,
                 );
             }
@@ -2051,24 +2126,13 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                 let fill = if !item.enabled {
                     COL_BTN_DISABLED
                 } else if down {
-                    COL_BTN_GLASS_PRESS
+                    COL_BTN_PRESS
                 } else if active {
-                    COL_BTN_GLASS_HOVER
+                    COL_BTN_HOVER
                 } else {
-                    COL_BTN_GLASS
+                    COL_BTN
                 };
                 canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, fill);
-                if item.enabled {
-                    canvas.stroke_round_rect(
-                        item.rect.x,
-                        item.rect.y,
-                        item.rect.w,
-                        item.rect.h,
-                        r,
-                        s(1.0).max(1.0),
-                        COL_BTN_GLASS_BORDER,
-                    );
-                }
                 let label = match item.name {
                     "refresh" => "刷新",
                     "select_all" => "全选",
@@ -2084,7 +2148,11 @@ fn draw_recordings_canvas(canvas: &mut GlassCanvas, state: &RecState, layout: &R
                     item.rect.h,
                     s(12.0),
                     false,
-                    if item.enabled { COL_TEXT_PRIMARY } else { COL_TEXT_DISABLED },
+                    if item.enabled {
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_DISABLED
+                    },
                     TextAlign::Center,
                 );
             }
@@ -2105,27 +2173,22 @@ fn reload_recordings(state: &mut RecState) {
     }
     retain_selectable(&state.rows, &mut state.checked);
     let visible = compute_rec_layout(state).visible;
-    state.scroll = crate::recordings_select::clamp_scroll(state.rows.len(), visible, state.scroll as i32);
+    state.scroll =
+        crate::recordings_select::clamp_scroll(state.rows.len(), visible, state.scroll as i32);
 }
 
-fn paint_recordings_to_hdc(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let guard = REC_STATE.lock().unwrap();
-        if let Some(state) = guard.as_ref() {
-            let layout = compute_rec_layout(state);
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let w = (client.right - client.left).max(layout.width);
-            let h = (client.bottom - client.top).max(layout.height);
-            if let Some(mut canvas) = GlassCanvas::new(w, h) {
-                draw_recordings_canvas(&mut canvas, state, &layout);
-                canvas.present(hdc);
+fn paint_recordings_surface() {
+    let guard = REC_STATE.lock().unwrap();
+    if let Some(state) = guard.as_ref() {
+        let layout = compute_rec_layout(state);
+        REC_SURFACE.with(|slot| {
+            if let Some(surf) = slot.borrow_mut().as_mut() {
+                let _ = surf.resize(layout.width, layout.height, layout.shadow_pad, layout.radius);
+                let _ = surf.paint(|canvas| {
+                    draw_recordings_canvas(canvas, state, &layout);
+                });
             }
-        }
-        drop(guard);
-        let _ = EndPaint(hwnd, &ps);
+        });
     }
 }
 
@@ -2154,7 +2217,7 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
             if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
                 reload_recordings(state);
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             return;
         }
     }
@@ -2172,7 +2235,6 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
         preview: None,
         scroll: 0,
         dpi,
-        rounded: true,
         hover_item: -1,
         pressed_item: -1,
         hover_row: -1,
@@ -2185,39 +2247,44 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
     let layout = compute_rec_layout(&state);
     REC_STATE.lock().unwrap().replace(state);
 
+    let pad = layout.shadow_pad;
     let x = ((work.left + work.right - layout.width) / 2).max(work.left);
     let y = ((work.top + work.bottom - layout.height) / 2).max(work.top);
     let rec_class = wide("KunSoundcoreWorkMicRecordings");
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             PCWSTR(rec_class.as_ptr()),
             w!("整理录音 · 录音豆麦克风"),
-            WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
-            x,
-            y,
-            layout.width,
-            layout.height,
+            WS_POPUP | WS_MINIMIZEBOX,
+            x - pad,
+            y - pad,
+            layout.width + pad * 2,
+            layout.height + pad * 2,
             None,
             None,
             GetModuleHandleW(None).unwrap_or_default(),
             None,
         )
         .unwrap_or_default();
-        let report = apply_glass(hwnd);
         if let Some(st) = REC_STATE.lock().unwrap().as_mut() {
-            st.rounded = report.rounded;
             st.dpi = window_dpi(hwnd);
         }
-        crate::win::tray::log_line(&format!(
-            "recordings glass backdrop={} frame={} rounded={} dpi={}",
-            report.system_backdrop, report.frame_extended, report.rounded, dpi
-        ));
+        if let Ok(surf) =
+            GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+        {
+            let report = surf.report();
+            crate::win::tray::log_line(&format!(
+                "recordings composition glass live={} radius={:.1} dpi={}",
+                report.live_backdrop, report.corner_radius, dpi
+            ));
+            REC_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
+        }
         *REC_HWND.lock().unwrap() = hwnd.0 as isize;
+        paint_recordings_surface();
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
-        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -2325,9 +2392,7 @@ fn activate_rec_button(hwnd: HWND, name: &str) {
             }
         }
     }
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
-    }
+    paint_recordings_surface();
 }
 
 unsafe extern "system" fn recordings_proc(
@@ -2338,15 +2403,38 @@ unsafe extern "system" fn recordings_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            let (sx, sy) = screen_xy(lparam);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let pad = REC_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| scale_i(SHADOW_DIP, s.dpi))
+                .unwrap_or(0);
+            if sx >= wr.left + pad
+                && sx < wr.right - pad
+                && sy >= wr.top + pad
+                && sy < wr.bottom - pad
+            {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
         WM_PAINT => {
-            paint_recordings_to_hdc(hwnd);
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            paint_recordings_surface();
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_PREVIEW_PROGRESS => {
             if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
                 reload_recordings(state);
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             LRESULT(0)
         }
         WM_PREVIEW_DONE => {
@@ -2359,22 +2447,22 @@ unsafe extern "system" fn recordings_proc(
                 }
                 reload_recordings(state);
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             LRESULT(0)
         }
         WM_RECORDINGS_CHANGED => {
             if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
                 reload_recordings(state);
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let (x, y) = mouse_xy(lparam);
             let mut changed = false;
             let mut start_track = false;
             if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
                 let layout = compute_rec_layout(state);
+                let (x, y) = mouse_xy_inset(lparam, layout.shadow_pad);
                 let item = rec_item_at(&layout, x, y);
                 let (zone, row) = rec_hit_row(&layout, state.scroll, x, y);
                 let play = if zone == "play" { row } else { -1 };
@@ -2399,7 +2487,7 @@ unsafe extern "system" fn recordings_proc(
                 let _ = TrackMouseEvent(&mut tme);
             }
             if changed {
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_recordings_surface();
             }
             LRESULT(0)
         }
@@ -2413,18 +2501,18 @@ unsafe extern "system" fn recordings_proc(
                 state.down_row_zone = "none";
                 state.down_row_index = -1;
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = mouse_xy(lparam);
             let mut drag_window = false;
             {
                 let mut guard = REC_STATE.lock().unwrap();
                 if let Some(state) = guard.as_mut() {
                     let layout = compute_rec_layout(state);
+                    let (x, y) = mouse_xy_inset(lparam, layout.shadow_pad);
                     let item = rec_item_at(&layout, x, y);
-                    if item < 0 && y < layout.header_h {
+                    if item < 0 && y >= 0.0 && y < layout.header_h {
                         drag_window = true;
                     } else {
                         state.pressed_item = item;
@@ -2448,18 +2536,18 @@ unsafe extern "system" fn recordings_proc(
                 let _ = ReleaseCapture();
                 let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
             } else {
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_recordings_surface();
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = mouse_xy(lparam);
             let mut btn_action: Option<&'static str> = None;
             let mut play_row: Option<(u32, u32)> = None;
             {
                 let mut guard = REC_STATE.lock().unwrap();
                 if let Some(state) = guard.as_mut() {
                     let layout = compute_rec_layout(state);
+                    let (x, y) = mouse_xy_inset(lparam, layout.shadow_pad);
                     let item = rec_item_at(&layout, x, y);
                     let (zone, row) = rec_hit_row(&layout, state.scroll, x, y);
                     let was_item = state.pressed_item;
@@ -2505,9 +2593,9 @@ unsafe extern "system" fn recordings_proc(
                     }
                     reload_recordings(state);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_recordings_surface();
             } else {
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_recordings_surface();
             }
             LRESULT(0)
         }
@@ -2517,7 +2605,7 @@ unsafe extern "system" fn recordings_proc(
                 let visible = compute_rec_layout(state).visible;
                 state.scroll = scroll_by(state.rows.len(), visible, state.scroll, wheel_rows(delta));
             }
-            let _ = InvalidateRect(hwnd, None, false);
+            paint_recordings_surface();
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -2536,7 +2624,31 @@ unsafe extern "system" fn recordings_proc(
                 if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
                     state.scroll = scroll_by(state.rows.len(), visible, state.scroll, rows);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                paint_recordings_surface();
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            let need_capture = REC_SURFACE.with(|slot| {
+                slot.borrow().as_ref().map(|s| !s.live_backdrop).unwrap_or(false)
+            });
+            if need_capture {
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let pad = REC_STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| scale_i(SHADOW_DIP, s.dpi))
+                    .unwrap_or(0);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+                REC_SURFACE.with(|slot| {
+                    if let Some(surf) = slot.borrow_mut().as_mut() {
+                        let _ = surf.capture_screen_backdrop(wr.left + pad, wr.top + pad);
+                    }
+                });
+                let _ = ShowWindow(hwnd, SW_SHOW);
             }
             LRESULT(0)
         }
@@ -2545,6 +2657,7 @@ unsafe extern "system" fn recordings_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            REC_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *REC_HWND.lock().unwrap() = 0;
             REC_STATE.lock().unwrap().take();
             LRESULT(0)
@@ -2582,9 +2695,9 @@ pub fn notify_recordings_changed() {
 struct ToastState {
     notice: Notice,
     dpi: u32,
-    rounded: bool,
     width: i32,
     height: i32,
+    shadow_pad: i32,
     body_lines: Vec<String>,
 }
 
@@ -2609,6 +2722,65 @@ pub fn hide_toast() {
     }
 }
 
+fn paint_toast_surface() {
+    let snapshot = TOAST_STATE.lock().unwrap().as_ref().map(|st| {
+        (
+            st.notice.clone(),
+            st.dpi,
+            st.width,
+            st.height,
+            st.body_lines.clone(),
+        )
+    });
+    if let Some((notice, dpi, width, height, body_lines)) = snapshot {
+        TOAST_SURFACE.with(|slot| {
+            if let Some(surf) = slot.borrow_mut().as_mut() {
+                let _ = surf.paint(|canvas| {
+                    let s = |v: f32| scale(v, dpi);
+                    let pad = s(14.0);
+                    let badge = s(28.0);
+                    canvas.paint_top_sheen(dpi);
+                    canvas.draw_bean_badge(
+                        pad,
+                        (height as f32 - badge) * 0.5,
+                        badge,
+                        &notice.tone,
+                    );
+                    let text_x = pad + badge + s(11.0);
+                    let text_w = width as f32 - text_x - pad;
+                    let title_h = s(18.0);
+                    let body_h = body_lines.len() as f32 * s(16.5);
+                    let total_h = title_h + if body_h > 0.0 { s(3.0) + body_h } else { 0.0 };
+                    let top = (height as f32 - total_h) * 0.5;
+                    canvas.draw_text_line(
+                        &notice.title,
+                        text_x,
+                        top,
+                        text_w,
+                        title_h,
+                        s(13.0),
+                        true,
+                        COL_TEXT_PRIMARY,
+                        TextAlign::Left,
+                    );
+                    if !body_lines.is_empty() {
+                        canvas.draw_wrapped_lines(
+                            &body_lines,
+                            text_x,
+                            top + title_h + s(3.0),
+                            text_w,
+                            s(16.5),
+                            s(11.5),
+                            false,
+                            COL_TEXT_SECONDARY,
+                        );
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
     if !notice.toast || notice.title.is_empty() || panel_open() {
         return;
@@ -2618,44 +2790,46 @@ pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
     let (cx, cy) = anchor_center(anchor);
     let (work, dpi) = monitor_at(cx, cy);
     let s = |v: f32| scale(v, dpi);
-    let pad = s(12.0);
+    let pad = s(14.0);
     let badge = s(28.0);
-    let text_x = pad + badge + s(10.0);
-    let width = scale_i(308.0, dpi);
+    let text_x = pad + badge + s(11.0);
+    let width = scale_i(312.0, dpi);
     let max_text_w = (width as f32 - text_x - pad).max(s(120.0));
     let body_lines = if notice.body.is_empty() {
         Vec::new()
     } else {
-        TextMeasurer::new()
-            .map(|m| m.wrap(&notice.body, s(12.0), false, max_text_w))
-            .unwrap_or_else(|| vec![notice.body.clone()])
+        wrap_text_px(&notice.body, s(11.5), false, max_text_w)
     };
     let title_h = s(18.0);
     let body_h = body_lines.len() as f32 * s(16.5);
     let text_h = title_h + if body_h > 0.0 { s(3.0) + body_h } else { 0.0 };
     let height = (pad * 2.0 + text_h.max(badge)).ceil() as i32;
     let margin = scale_i(12.0, dpi);
+    let shadow_pad = scale_i(20.0, dpi);
+    let radius = s(TOAST_RADIUS_DIP);
 
     TOAST_STATE.lock().unwrap().replace(ToastState {
         notice: notice.clone(),
         dpi,
-        rounded: true,
         width,
         height,
+        shadow_pad,
         body_lines,
     });
 
+    let tx = work.right - width - margin;
+    let ty = work.bottom - height - margin;
     let toast_class = wide("KunSoundcoreWorkMicTrayToast");
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             PCWSTR(toast_class.as_ptr()),
             w!("录音豆麦克风"),
             WS_POPUP,
-            work.right - width - margin,
-            work.bottom - height - margin,
-            width,
-            height,
+            tx - shadow_pad,
+            ty - shadow_pad,
+            width + shadow_pad * 2,
+            height + shadow_pad * 2,
             None,
             None,
             GetModuleHandleW(None).unwrap_or_default(),
@@ -2663,10 +2837,10 @@ pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
         )
         .unwrap_or_default();
         *TOAST_HWND.lock().unwrap() = hwnd.0 as isize;
-        let report = apply_glass(hwnd);
-        if let Some(st) = TOAST_STATE.lock().unwrap().as_mut() {
-            st.rounded = report.rounded;
+        if let Ok(surf) = GlassSurface::attach(hwnd, tx, ty, width, height, shadow_pad, radius) {
+            TOAST_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
         }
+        paint_toast_surface();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
@@ -2677,7 +2851,6 @@ pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
             0,
             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
         );
-        let _ = InvalidateRect(hwnd, None, false);
         let _ = SetTimer(hwnd, TIMER_TOAST_LIFE, toast_life_ms(notice), None);
     }
 }
@@ -2690,48 +2863,30 @@ unsafe extern "system" fn toast_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            let (sx, sy) = screen_xy(lparam);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let pad = TOAST_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|t| t.shadow_pad)
+                .unwrap_or(0);
+            if sx >= wr.left + pad
+                && sx < wr.right - pad
+                && sy >= wr.top + pad
+                && sy < wr.bottom - pad
+            {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(st) = TOAST_STATE.lock().unwrap().as_ref() {
-                if let Some(mut canvas) = GlassCanvas::new(st.width, st.height) {
-                    let s = |v: f32| scale(v, st.dpi);
-                    let pad = s(12.0);
-                    let badge = s(28.0);
-                    canvas.paint_glass_shell(st.dpi, st.rounded);
-                    canvas.draw_bean_badge(pad, (st.height as f32 - badge) * 0.5, badge, &st.notice.tone);
-                    let text_x = pad + badge + s(10.0);
-                    let text_w = st.width as f32 - text_x - pad;
-                    let title_h = s(18.0);
-                    let body_h = st.body_lines.len() as f32 * s(16.5);
-                    let total_h = title_h + if body_h > 0.0 { s(3.0) + body_h } else { 0.0 };
-                    let top = (st.height as f32 - total_h) * 0.5;
-                    canvas.draw_text_line(
-                        &st.notice.title,
-                        text_x,
-                        top,
-                        text_w,
-                        title_h,
-                        s(13.0),
-                        true,
-                        COL_TEXT_PRIMARY,
-                        TextAlign::Left,
-                    );
-                    if !st.body_lines.is_empty() {
-                        canvas.draw_wrapped_lines(
-                            &st.body_lines,
-                            text_x,
-                            top + title_h + s(3.0),
-                            text_w,
-                            s(16.5),
-                            s(11.5),
-                            false,
-                            COL_TEXT_SECONDARY,
-                        );
-                    }
-                    canvas.present(hdc);
-                }
-            }
+            let _ = BeginPaint(hwnd, &mut ps);
+            paint_toast_surface();
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -2747,6 +2902,7 @@ unsafe extern "system" fn toast_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_TOAST_LIFE);
+            TOAST_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *TOAST_HWND.lock().unwrap() = 0;
             TOAST_STATE.lock().unwrap().take();
             LRESULT(0)
@@ -2771,23 +2927,13 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
     };
 
     if mode == "idle-bench" {
-        // Measure idle memory after reading mics + showing and closing a toast, matching real tray startup
-        // without conflicting with the installed tray's mutex or touching Bluetooth/audio devices.
         let _mics = crate::win::mic::read();
         show_toast(&crate::tray_model::started(), None);
         let start = std::time::Instant::now();
         unsafe {
             let mut msg = MSG::default();
             while start.elapsed() < std::time::Duration::from_millis(duration_ms.max(500) as u64) {
-                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                    &mut msg,
-                    None,
-                    0,
-                    0,
-                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-                )
-                .as_bool()
-                {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -2803,7 +2949,6 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
     let show_panel_win = matches!(mode, "panel" | "both");
     let show_rec_win = matches!(mode, "recordings" | "recordings-preview" | "both");
     let with_preview = mode == "recordings-preview";
-
     let mut hwnds = Vec::new();
 
     if show_panel_win {
@@ -2818,8 +2963,9 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             auto_clean: false,
         };
         let layout = compute_panel_layout(&model, dpi);
-        let x = work.left + scale_i(110.0, dpi);
-        let y = work.top + scale_i(120.0, dpi);
+        let pad = layout.shadow_pad;
+        let x = work.left + scale_i(96.0, dpi);
+        let y = work.top + scale_i(110.0, dpi);
         PANEL_STATE.lock().unwrap().replace(PanelState {
             owner: None,
             model,
@@ -2831,7 +2977,6 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             x,
             edge: y,
             grow_up: false,
-            rounded: true,
             hover: -1,
             pressed: -1,
             tracking_leave: false,
@@ -2840,25 +2985,27 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
         let panel_class = wide(PANEL_CLASS);
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(panel_class.as_ptr()),
                 w!("录音豆麦克风"),
-                WS_POPUP | WS_VISIBLE,
-                x,
-                y,
-                layout.width,
-                layout.height,
+                WS_POPUP,
+                x - pad,
+                y - pad,
+                layout.width + pad * 2,
+                layout.height + pad * 2,
                 None,
                 None,
                 GetModuleHandleW(None).unwrap_or_default(),
                 None,
             )
             .unwrap_or_default();
-            let report = apply_glass(hwnd);
-            if let Some(st) = PANEL_STATE.lock().unwrap().as_mut() {
-                st.rounded = report.rounded;
+            if let Ok(surf) =
+                GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+            {
+                PANEL_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
             }
             *PANEL_HWND.lock().unwrap() = hwnd.0 as isize;
+            paint_panel_surface();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = InvalidateRect(hwnd, None, false);
             hwnds.push(hwnd);
@@ -2938,7 +3085,6 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             preview,
             scroll: 0,
             dpi,
-            rounded: true,
             hover_item: -1,
             pressed_item: -1,
             hover_row: -1,
@@ -2948,35 +3094,38 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             tracking_leave: false,
         };
         let layout = compute_rec_layout(&state);
+        let pad = layout.shadow_pad;
         REC_STATE.lock().unwrap().replace(state);
         let x = if show_panel_win {
-            work.left + scale_i(110.0 + PANEL_DIP_W + 28.0, dpi)
+            work.left + scale_i(96.0 + PANEL_DIP_W + 32.0, dpi)
         } else {
             (work.left + work.right - layout.width) / 2
         };
-        let y = work.top + scale_i(90.0, dpi);
+        let y = work.top + scale_i(72.0, dpi);
         let rec_class = wide("KunSoundcoreWorkMicRecordings");
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_APPWINDOW | WS_EX_TOPMOST,
+                WS_EX_APPWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(rec_class.as_ptr()),
                 w!("整理录音 · 录音豆麦克风"),
-                WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
-                x,
-                y,
-                layout.width,
-                layout.height,
+                WS_POPUP | WS_MINIMIZEBOX,
+                x - pad,
+                y - pad,
+                layout.width + pad * 2,
+                layout.height + pad * 2,
                 None,
                 None,
                 GetModuleHandleW(None).unwrap_or_default(),
                 None,
             )
             .unwrap_or_default();
-            let report = apply_glass(hwnd);
-            if let Some(st) = REC_STATE.lock().unwrap().as_mut() {
-                st.rounded = report.rounded;
+            if let Ok(surf) =
+                GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+            {
+                REC_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
             }
             *REC_HWND.lock().unwrap() = hwnd.0 as isize;
+            paint_recordings_surface();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = InvalidateRect(hwnd, None, false);
             hwnds.push(hwnd);
@@ -3002,15 +3151,7 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             if !any_alive {
                 break;
             }
-            while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                &mut msg,
-                None,
-                0,
-                0,
-                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-            )
-            .as_bool()
-            {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

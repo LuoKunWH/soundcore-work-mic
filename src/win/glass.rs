@@ -1,70 +1,134 @@
-//! Native Windows 11/10 DWM Acrylic glass backdrop and hardware-antialiased GDI+ PARGB canvas.
-//! Uses zero heap-loaded font files (native Microsoft YaHei UI via GDI+) to keep RAM minimal.
+//! Smooth-grade Windows.UI.Composition dark frosted glass engine.
+//!
+//! Renders true live HostBackdropBrush + D2D1Saturation(1.55) vibrancy blur inside Windows' own
+//! DWM compositor with generous rounded corners, soft wide ambient drop shadows, top-to-bottom
+//! fading luminous 1px glass rims, and Direct2D/DirectWrite content painted on D3D11 WARP
+//! (avoiding ~80 MB of discrete GPU driver DLL overhead in the process).
 
 #![cfg(windows)]
 
 use crate::text_wrap::wrap_text;
-use std::ptr;
-use std::sync::OnceLock;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
+use std::cell::RefCell;
+use std::rc::Rc;
+use windows::core::{implement, h, w, Error, GUID, HSTRING, Interface, PCWSTR, Result};
+use windows::Foundation::Numerics::{Matrix3x2, Vector2, Vector3};
+use windows::Foundation::{IPropertyValue, PropertyValue, Size};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
 };
+use windows::System::DispatcherQueueController;
+use windows::UI::Color as UiColor;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionColorBrush, CompositionDrawingSurface, CompositionEffectSourceParameter,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionSpriteShape,
+    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, ShapeVisual,
+    SpriteVisual,
+};
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1Saturation, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
     MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
-use windows::Win32::Graphics::GdiPlus::{
-    CompositingQualityHighQuality, FillModeWinding, FontStyleBold, FontStyleRegular,
-    GdipAddPathArc, GdipCloneStringFormat, GdipClosePathFigure, GdipCreateBitmapFromScan0,
-    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateLineBrush, GdipCreatePath,
-    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
-    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
-    GdipDrawLine, GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath,
-    GdipGetImageGraphicsContext, GdipGraphicsClear, GdipMeasureString, GdipSetCompositingQuality,
-    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
-    GdipSetTextRenderingHint, GdipStringFormatGetGenericTypographic, GdiplusStartup,
-    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage,
-    GpLineGradient, GpPath, GpPen, GpSolidFill, GpStringFormat, PixelOffsetModeHighQuality,
-    PointF, RectF, SmoothingModeHighQuality, Status, StringAlignmentCenter, StringAlignmentFar,
-    StringAlignmentNear, StringFormatFlagsMeasureTrailingSpaces, StringFormatFlagsNoWrap,
-    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
-    WrapModeTileFlipXY,
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
 };
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 
-// PixelFormat32bppPARGB = 11 | (32 << 8) | 0x00040000 | 0x00080000 | 0x00020000
-const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
-
-static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
-
-#[derive(Clone, Copy)]
-struct SharedFontFamily(*mut GpFontFamily);
-unsafe impl Send for SharedFontFamily {}
-unsafe impl Sync for SharedFontFamily {}
-
-static FONT_FAMILY: OnceLock<SharedFontFamily> = OnceLock::new();
-
-#[inline]
-pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+#[derive(Clone, Copy, Debug)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
 }
 
-#[inline]
-pub const fn rgb_argb(a: u8, rgb: u32) -> u32 {
-    ((a as u32) << 24) | (rgb & 0x00FF_FFFF)
+impl Rgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+
+    pub const fn hex(rgb: u32, a: f32) -> Self {
+        Self {
+            r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
+            g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
+            b: (rgb & 0xFF) as f32 / 255.0,
+            a,
+        }
+    }
+
+    pub const fn white(a: f32) -> Self {
+        Self {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a,
+        }
+    }
+
+    pub const fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a,
+        }
+    }
+
+    pub fn ui(self) -> UiColor {
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        UiColor {
+            A: q(self.a),
+            R: q(self.r),
+            G: q(self.g),
+            B: q(self.b),
+        }
+    }
 }
 
-#[inline]
 pub fn shade_rgb(rgb: u32, factor: f32) -> u32 {
     let r = (((rgb >> 16) & 0xFF) as f32 * factor).clamp(0.0, 255.0).round() as u32;
     let g = (((rgb >> 8) & 0xFF) as f32 * factor).clamp(0.0, 255.0).round() as u32;
@@ -117,165 +181,14 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
     }
 }
 
+#[inline]
 pub fn scale(px: f32, dpi: u32) -> f32 {
     px * dpi as f32 / 96.0
 }
 
+#[inline]
 pub fn scale_i(px: f32, dpi: u32) -> i32 {
     scale(px, dpi).round() as i32
-}
-
-pub struct GlassReport {
-    pub system_backdrop: bool,
-    pub frame_extended: bool,
-    pub rounded: bool,
-}
-
-/// Apply authentic Windows 11 DWM Dark Acrylic backdrop + hardware rounded corners + subtle luminous rim.
-/// Must be called on a non-WS_EX_LAYERED window (never with UpdateLayeredWindow or SetWindowRgn).
-pub fn apply_glass(hwnd: HWND) -> GlassReport {
-    unsafe {
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            4,
-        );
-
-        let corner = DWMWCP_ROUND;
-        let rounded = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            4,
-        )
-        .is_ok();
-
-        // Crisp cool-frosted luminous outer rim (COLORREF is 0x00BBGGRR: RGB 144, 158, 182).
-        let border = COLORREF(0x00B6_9E90);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border as *const _ as *const _,
-            4,
-        );
-
-        // Extend DWM glass sheet over the full client area.
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let frame_extended = DwmExtendFrameIntoClientArea(hwnd, &margins).is_ok();
-
-        // Prefer live Acrylic blur behind (WCA ACCENT_ENABLE_ACRYLICBLURBEHIND) so the dark
-        // frosted glass keeps blurring the desktop & windows behind it even when unfocused
-        // (unlike DWMSBT_TRANSIENTWINDOW which falls back to solid opaque gray when inactive).
-        let acrylic_live = enable_acrylic_blur_behind(hwnd);
-        let system_backdrop = if acrylic_live {
-            true
-        } else {
-            let backdrop = DWMSBT_TRANSIENTWINDOW;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &backdrop as *const _ as *const _,
-                4,
-            )
-            .is_ok()
-        };
-
-        GlassReport {
-            system_backdrop,
-            frame_extended,
-            rounded,
-        }
-    }
-}
-
-fn enable_acrylic_blur_behind(hwnd: HWND) -> bool {
-    #[repr(C)]
-    struct AccentPolicy {
-        state: u32,
-        flags: u32,
-        color: u32,
-        animation: u32,
-    }
-    #[repr(C)]
-    struct CompositionAttrib {
-        attrib: u32,
-        data: *mut core::ffi::c_void,
-        size: usize,
-    }
-    type SetAttr = unsafe extern "system" fn(HWND, *mut CompositionAttrib) -> i32;
-    unsafe {
-        let Ok(user32) =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("user32.dll"))
-        else {
-            return false;
-        };
-        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
-            user32,
-            windows::core::s!("SetWindowCompositionAttribute"),
-        ) else {
-            return false;
-        };
-        let set_attr: SetAttr = std::mem::transmute(proc);
-        // ABGR: alpha=0x88 (~53%), B=0x20 (32), G=0x16 (22), R=0x10 (16) -> deep smoked glass
-        // that clearly blurs wallpaper & windows behind while keeping white text effortlessly crisp.
-        let mut policy = AccentPolicy {
-            state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-            flags: 2,
-            color: 0x8820_1610,
-            animation: 0,
-        };
-        let mut data = CompositionAttrib {
-            attrib: 19, // WCA_ACCENT_POLICY
-            data: &mut policy as *mut _ as *mut _,
-            size: std::mem::size_of::<AccentPolicy>(),
-        };
-        set_attr(hwnd, &mut data) != 0
-    }
-}
-
-fn ensure_gdiplus() {
-    GDIPLUS_TOKEN.get_or_init(|| unsafe {
-        let mut token: usize = 0;
-        let input = GdiplusStartupInput {
-            GdiplusVersion: 1,
-            ..Default::default()
-        };
-        let _ = GdiplusStartup(&mut token, &input, ptr::null_mut());
-        token
-    });
-}
-
-fn ui_font_family() -> *mut GpFontFamily {
-    ensure_gdiplus();
-    FONT_FAMILY
-        .get_or_init(|| unsafe {
-            let candidates = [
-                w!("Microsoft YaHei UI"),
-                w!("Microsoft YaHei"),
-                w!("Segoe UI"),
-            ];
-            for name in candidates {
-                let mut family: *mut GpFontFamily = ptr::null_mut();
-                if GdipCreateFontFamilyFromName(name, ptr::null_mut(), &mut family) == Status(0)
-                    && !family.is_null()
-                {
-                    return SharedFontFamily(family);
-                }
-            }
-            SharedFontFamily(ptr::null_mut())
-        })
-        .0
-}
-
-fn wide_units(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,180 +198,1097 @@ pub enum TextAlign {
     Right,
 }
 
-/// Offscreen 32-bit premultiplied ARGB canvas backed by a top-down DIBSection.
-/// Presents via BitBlt(SRCCOPY) directly onto a DWM-extended glass window so alpha=0
-/// shows pure live Acrylic blur and antialiased shapes/text composite cleanly over it.
-pub struct GlassCanvas {
-    pub width: i32,
-    pub height: i32,
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old_obj: HGDIOBJ,
-    gp_bitmap: *mut GpBitmap,
-    gp_graphics: *mut GpGraphics,
+// ============================================================================
+// Minimal Saturation Effect for Windows.UI.Composition HostBackdropBrush
+// ============================================================================
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    amount: f32,
+    source: IGraphicsEffectSource,
 }
 
-impl GlassCanvas {
-    pub fn new(width: i32, height: i32) -> Option<Self> {
-        ensure_gdiplus();
-        let width = width.max(1);
-        let height = height.max(1);
-        unsafe {
-            let screen = GetDC(HWND::default());
-            let mem_dc = CreateCompatibleDC(screen);
-            ReleaseDC(HWND::default(), screen);
-            if mem_dc.is_invalid() {
-                return None;
-            }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-            let bitmap = match CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
-                _ => {
-                    let _ = DeleteDC(mem_dc);
-                    return None;
-                }
-            };
-            let old_obj = SelectObject(mem_dc, bitmap);
-            let mut gp_bitmap: *mut GpBitmap = ptr::null_mut();
-            if GdipCreateBitmapFromScan0(
-                width,
-                height,
-                width * 4,
-                PIXEL_FORMAT_32BPP_PARGB,
-                Some(bits as *const u8),
-                &mut gp_bitmap,
-            ) != Status(0)
-                || gp_bitmap.is_null()
-            {
-                SelectObject(mem_dc, old_obj);
-                let _ = DeleteObject(bitmap);
-                let _ = DeleteDC(mem_dc);
-                return None;
-            }
-            let mut gp_graphics: *mut GpGraphics = ptr::null_mut();
-            if GdipGetImageGraphicsContext(gp_bitmap as *mut GpImage, &mut gp_graphics) != Status(0)
-                || gp_graphics.is_null()
-            {
-                let _ = GdipDisposeImage(gp_bitmap as *mut GpImage);
-                SelectObject(mem_dc, old_obj);
-                let _ = DeleteObject(bitmap);
-                let _ = DeleteDC(mem_dc);
-                return None;
-            }
-            let _ = GdipSetSmoothingMode(gp_graphics, SmoothingModeHighQuality);
-            let _ = GdipSetPixelOffsetMode(gp_graphics, PixelOffsetModeHighQuality);
-            let _ = GdipSetCompositingQuality(gp_graphics, CompositingQualityHighQuality);
-            let _ = GdipSetTextRenderingHint(gp_graphics, TextRenderingHintAntiAliasGridFit);
-            let _ = GdipGraphicsClear(gp_graphics, 0x0000_0000);
-            Some(Self {
-                width,
-                height,
-                mem_dc,
-                bitmap,
-                old_obj,
-                gp_bitmap,
-                gp_graphics,
-            })
-        }
+impl SaturationEffect {
+    fn new(source: IGraphicsEffectSource, amount: f32) -> IGraphicsEffect {
+        Self { amount, source }.into()
     }
+}
 
-    /// Paint Smooth-style dark frosted glass depth sheen + crisp luminous inner rim.
-    /// Keeps client alpha light so the live blurred Windows 11 Acrylic backdrop shines vividly through.
-    pub fn paint_glass_shell(&mut self, dpi: u32, rounded: bool) {
-        let w = self.width as f32;
-        let h = self.height as f32;
-        let r = if rounded { scale(8.0, dpi) } else { 0.0 };
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::new())
+    }
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
 
-        // Whisper-light vertical dark depth tint so blurred wallpaper stays rich & alive.
-        self.fill_rect_vgrad(0.0, 0.0, w, h, argb(26, 14, 20, 34), argb(56, 8, 11, 20));
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
 
-        // Soft top glass specular sheen catching light along the upper rim.
-        let sheen_h = scale(48.0, dpi).min(h * 0.35);
-        self.fill_rect_vgrad(0.0, 0.0, w, sheen_h, argb(32, 232, 242, 255), argb(0, 255, 255, 255));
-
-        // Crisp 1px inner luminous glass border (pairs cleanly with DWM's rounded outer rim).
-        let stroke_w = scale(1.0, dpi).max(1.0);
-        if rounded {
-            self.stroke_round_rect(
-                stroke_w * 0.5,
-                stroke_w * 0.5,
-                w - stroke_w,
-                h - stroke_w,
-                (r - stroke_w * 0.5).max(1.0),
-                stroke_w,
-                argb(60, 255, 255, 255),
-            );
-            // Extra crisp bright highlight across top inner edge.
-            self.draw_line(
-                r,
-                stroke_w * 0.5,
-                w - r,
-                stroke_w * 0.5,
-                stroke_w,
-                argb(122, 255, 255, 255),
-            );
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1Saturation)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _: &PCWSTR,
+        _: *mut u32,
+        _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        if index == 0 {
+            PropertyValue::CreateSingle(self.amount)?.cast()
         } else {
-            self.stroke_round_rect(
-                0.5,
-                0.5,
-                w - 1.0,
-                h - 1.0,
+            Err(E_INVALIDARG.into())
+        }
+    }
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+// ============================================================================
+// Thread-local Composition + D2D (WARP) + DirectWrite Engine
+// ============================================================================
+
+struct Engine {
+    _queue: Option<DispatcherQueueController>,
+    compositor: Compositor,
+    d2d_factory: ID2D1Factory1,
+    d2d_device: ID2D1Device,
+    d3d_device: ID3D11Device,
+    graphics: CompositionGraphicsDevice,
+    dwrite: IDWriteFactory,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<Rc<Engine>>> = const { RefCell::new(None) };
+    static DWRITE_ONLY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
+    static ACTIVE_SURFACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn system_transparency_enabled() -> bool {
+    unsafe {
+        let mut val: u32 = 1;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let ok = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+        .is_ok();
+        !ok || val != 0
+    }
+}
+
+fn create_d3d_warp() -> Result<ID3D11Device> {
+    unsafe {
+        let mut dev = None;
+        let mut last = Error::empty();
+        // Prefer WARP so UI painting does not pull ~80 MB of GPU driver DLLs into this tray process.
+        for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+            match D3D11CreateDevice(
+                None,
+                kind,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            ) {
+                Ok(()) => break,
+                Err(err) => last = err,
+            }
+        }
+        dev.ok_or(last)
+    }
+}
+
+fn get_engine() -> Result<Rc<Engine>> {
+    ENGINE.with(|slot| {
+        if let Some(eng) = slot.borrow().as_ref() {
+            return Ok(eng.clone());
+        }
+        let eng = Rc::new(init_engine()?);
+        *slot.borrow_mut() = Some(eng.clone());
+        Ok(eng)
+    })
+}
+
+fn init_engine() -> Result<Engine> {
+    unsafe {
+        let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+        .ok();
+        let compositor = Compositor::new()?;
+        let d2d_factory: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let d3d_device = create_d3d_warp()?;
+        let dxgi: IDXGIDevice = d3d_device.cast()?;
+        let d2d_device = d2d_factory.CreateDevice(&dxgi)?;
+        let graphics = compositor
+            .cast::<ICompositorInterop>()?
+            .CreateGraphicsDevice(&d2d_device)?;
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        Ok(Engine {
+            _queue: queue,
+            compositor,
+            d2d_factory,
+            d2d_device,
+            d3d_device,
+            graphics,
+            dwrite,
+        })
+    }
+}
+
+fn get_dwrite() -> Result<IDWriteFactory> {
+    DWRITE_ONLY.with(|slot| {
+        if let Some(dw) = slot.borrow().as_ref() {
+            return Ok(dw.clone());
+        }
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        *slot.borrow_mut() = Some(dw.clone());
+        Ok(dw)
+    })
+}
+
+pub fn trim_graphics_memory() {
+    ENGINE.with(|slot| {
+        if let Some(eng) = slot.borrow().as_ref() {
+            unsafe {
+                eng.d2d_device.ClearResources(0);
+                if let Ok(dxgi3) = eng.d3d_device.cast::<IDXGIDevice3>() {
+                    dxgi3.Trim();
+                }
+            }
+        }
+    });
+}
+
+fn release_engine_if_idle() {
+    let active = ACTIVE_SURFACES.with(|c| c.get());
+    if active == 0 {
+        trim_graphics_memory();
+        ENGINE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    } else {
+        trim_graphics_memory();
+    }
+}
+
+// ============================================================================
+// DirectWrite Text Measurement & Smart Wrapping (No DIB Allocation)
+// ============================================================================
+
+fn make_text_format(
+    dwrite: &IDWriteFactory,
+    px: f32,
+    bold: bool,
+    align: TextAlign,
+    ellipsis: bool,
+) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let fmt = dwrite.CreateTextFormat(
+            w!("Microsoft YaHei UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            px.max(6.0),
+            w!("zh-CN"),
+        )?;
+        let h_align = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        fmt.SetTextAlignment(h_align)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        if ellipsis {
+            let sign = dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            fmt.SetTrimming(&trimming, &sign)?;
+        }
+        Ok(fmt)
+    }
+}
+
+pub fn measure_text_px(text: &str, px: f32, bold: bool) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let Ok(dwrite) = get_dwrite() else {
+        return text.chars().count() as f32 * px * 0.72;
+    };
+    let Ok(fmt) = make_text_format(&dwrite, px, bold, TextAlign::Left, false) else {
+        return text.chars().count() as f32 * px * 0.72;
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = dwrite.CreateTextLayout(&units, &fmt, 4096.0, px * 2.5) else {
+            return text.chars().count() as f32 * px * 0.72;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace
+        } else {
+            text.chars().count() as f32 * px * 0.72
+        }
+    }
+}
+
+pub fn wrap_text_px(text: &str, px: f32, bold: bool, max_width: f32) -> Vec<String> {
+    wrap_text(text, max_width, |s| measure_text_px(s, px, bold))
+}
+
+// ============================================================================
+// Composition Glass Surface (HostBackdrop + Saturation + Rounded Clip + Rim + Shadow)
+// ============================================================================
+
+pub struct GlassReport {
+    pub live_backdrop: bool,
+    pub corner_radius: f32,
+}
+
+pub struct GlassSurface {
+    engine: Rc<Engine>,
+    _target: DesktopWindowTarget,
+    _root: ContainerVisual,
+    shadow_visual: SpriteVisual,
+    shadow_surface: Option<CompositionDrawingSurface>,
+    body: ContainerVisual,
+    clip_geo: CompositionRoundedRectangleGeometry,
+    backdrop: SpriteVisual,
+    backdrop_surface: Option<CompositionDrawingSurface>,
+    backdrop_brush: Option<CompositionSurfaceBrush>,
+    tint: SpriteVisual,
+    content_visual: SpriteVisual,
+    content_brush: CompositionSurfaceBrush,
+    content_surface: Option<CompositionDrawingSurface>,
+    rim_visual: ShapeVisual,
+    rim_geo: CompositionRoundedRectangleGeometry,
+    body_w: i32,
+    body_h: i32,
+    shadow_pad: i32,
+    radius: f32,
+    pub live_backdrop: bool,
+}
+
+impl GlassSurface {
+    /// Attach a live Windows.UI.Composition Liquid Glass tree to a `WS_EX_NOREDIRECTIONBITMAP` HWND.
+    /// `screen_x`/`screen_y` is the screen-space top-left of the visible rounded glass body (used
+    /// when Windows' system Transparency Effects are turned off so we still blur the live screen behind).
+    pub fn attach(
+        hwnd: HWND,
+        screen_x: i32,
+        screen_y: i32,
+        body_w: i32,
+        body_h: i32,
+        shadow_pad: i32,
+        radius: f32,
+    ) -> Result<Self> {
+        let engine = get_engine()?;
+        let c = &engine.compositor;
+        let target: DesktopWindowTarget = unsafe {
+            c.cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, false)?
+        };
+        let root = c.CreateContainerVisual()?;
+        let total_w = (body_w + shadow_pad * 2) as f32;
+        let total_h = (body_h + shadow_pad * 2) as f32;
+        root.SetSize(Vector2 {
+            X: total_w,
+            Y: total_h,
+        })?;
+        target.SetRoot(&root)?;
+
+        // 1. Floating soft ambient + contact drop shadow (compact NineGridBrush: tiny RAM!).
+        let shadow_visual = c.CreateSpriteVisual()?;
+        shadow_visual.SetSize(Vector2 {
+            X: total_w,
+            Y: total_h,
+        })?;
+
+        // 2. Clipped glass body container (true 20px smooth rounded corners).
+        let body = c.CreateContainerVisual()?;
+        body.SetOffset(Vector3 {
+            X: shadow_pad as f32,
+            Y: shadow_pad as f32,
+            Z: 0.0,
+        })?;
+        body.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        let clip_geo = c.CreateRoundedRectangleGeometry()?;
+        clip_geo.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        clip_geo.SetCornerRadius(Vector2 {
+            X: radius,
+            Y: radius,
+        })?;
+        body.SetClip(&c.CreateGeometricClipWithGeometry(&clip_geo)?)?;
+
+        // 2a. Blurred + color-vibrant desktop backdrop:
+        // - When Windows Transparency Effects are ON: live GPU HostBackdropBrush + Saturation(1.55)
+        // - When Windows Transparency Effects are OFF: fast blurred + saturated live screen backdrop
+        //   captured right behind the window before it appears (so glass stays genuinely translucent!).
+        let backdrop = c.CreateSpriteVisual()?;
+        backdrop.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        let mut live_backdrop = false;
+        let mut backdrop_brush = None;
+        if system_transparency_enabled() {
+            if let Ok(host_brush) = c.CreateHostBackdropBrush() {
+                let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                let fx = SaturationEffect::new(src.cast::<IGraphicsEffectSource>()?, 1.55);
+                if let Ok(factory) = c.CreateEffectFactory(&fx) {
+                    if let Ok(effect_brush) = factory.CreateBrush() {
+                        if effect_brush
+                            .SetSourceParameter(h!("behind"), &host_brush)
+                            .is_ok()
+                        {
+                            backdrop.SetBrush(&effect_brush)?;
+                            live_backdrop = true;
+                        }
+                    }
+                }
+                if !live_backdrop {
+                    backdrop.SetBrush(&host_brush)?;
+                    live_backdrop = true;
+                }
+            }
+        }
+        if !live_backdrop {
+            let sb = c.CreateSurfaceBrush()?;
+            sb.SetStretch(CompositionStretch::Fill)?;
+            backdrop.SetBrush(&sb)?;
+            backdrop_brush = Some(sb);
+        }
+
+        // 2b. Silky dark smoked glass vertical tint gradient (lets vibrant blur glow right through).
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        let tint_brush = c.CreateLinearGradientBrush()?;
+        tint_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        tint_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        tint_brush
+            .ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 0.0,
+                Rgba::new(13, 15, 24, 0.66).ui(),
+            )?)?;
+        tint_brush
+            .ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 1.0,
-                argb(84, 255, 255, 255),
-            );
+                Rgba::new(8, 10, 17, 0.74).ui(),
+            )?)?;
+        tint.SetBrush(&tint_brush)?;
+
+        // 2c. Direct2D/DirectWrite UI content surface.
+        let content_visual = c.CreateSpriteVisual()?;
+        content_visual.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        let content_brush = c.CreateSurfaceBrush()?;
+        content_brush.SetStretch(CompositionStretch::None)?;
+        content_brush.SetHorizontalAlignmentRatio(0.0)?;
+        content_brush.SetVerticalAlignmentRatio(0.0)?;
+        content_visual.SetBrush(&content_brush)?;
+
+        let body_kids = body.Children()?;
+        body_kids.InsertAtTop(&backdrop)?;
+        body_kids.InsertAtTop(&tint)?;
+        body_kids.InsertAtTop(&content_visual)?;
+
+        // 3. Top-to-bottom fading luminous 1px glass edge rim (catches light like crystal!).
+        let rim_visual = c.CreateShapeVisual()?;
+        rim_visual.SetOffset(Vector3 {
+            X: shadow_pad as f32,
+            Y: shadow_pad as f32,
+            Z: 0.0,
+        })?;
+        rim_visual.SetSize(Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        })?;
+        let rim_geo = c.CreateRoundedRectangleGeometry()?;
+        rim_geo.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+        rim_geo.SetSize(Vector2 {
+            X: (body_w as f32 - 1.0).max(1.0),
+            Y: (body_h as f32 - 1.0).max(1.0),
+        })?;
+        rim_geo.SetCornerRadius(Vector2 {
+            X: (radius - 0.5).max(1.0),
+            Y: (radius - 0.5).max(1.0),
+        })?;
+        let rim_shape: CompositionSpriteShape = c.CreateSpriteShapeWithGeometry(&rim_geo)?;
+        rim_shape.SetStrokeThickness(1.0)?;
+        let rim_brush = c.CreateLinearGradientBrush()?;
+        rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+        rim_brush
+            .ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(
+                0.0,
+                Rgba::white(0.34).ui(),
+            )?)?;
+        rim_brush
+            .ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(
+                0.45,
+                Rgba::white(0.15).ui(),
+            )?)?;
+        rim_brush
+            .ColorStops()?
+            .Append(&c.CreateColorGradientStopWithOffsetAndColor(
+                1.0,
+                Rgba::white(0.07).ui(),
+            )?)?;
+        rim_shape.SetStrokeBrush(&rim_brush)?;
+        rim_visual.Shapes()?.Append(&rim_shape)?;
+
+        let root_kids = root.Children()?;
+        root_kids.InsertAtTop(&shadow_visual)?;
+        root_kids.InsertAtTop(&body)?;
+        root_kids.InsertAtTop(&rim_visual)?;
+
+        ACTIVE_SURFACES.with(|cnt| cnt.set(cnt.get() + 1));
+
+        let mut this = Self {
+            engine,
+            _target: target,
+            _root: root,
+            shadow_visual,
+            shadow_surface: None,
+            body,
+            clip_geo,
+            backdrop,
+            backdrop_surface: None,
+            backdrop_brush,
+            tint,
+            content_visual,
+            content_brush,
+            content_surface: None,
+            rim_visual,
+            rim_geo,
+            body_w,
+            body_h,
+            shadow_pad,
+            radius,
+            live_backdrop,
+        };
+        this.rebuild_shadow()?;
+        if !this.live_backdrop {
+            let _ = this.capture_screen_backdrop(screen_x, screen_y);
+        }
+        Ok(this)
+    }
+
+    /// Capture, blur, and saturate the live desktop behind `(screen_x, screen_y, body_w, body_h)`
+    /// when Windows Transparency Effects are disabled.
+    pub fn capture_screen_backdrop(&mut self, screen_x: i32, screen_y: i32) -> Result<()> {
+        if self.live_backdrop {
+            return Ok(());
+        }
+        let Some(brush) = self.backdrop_brush.as_ref() else {
+            return Ok(());
+        };
+        let bw = self.body_w.max(2);
+        let bh = self.body_h.max(2);
+        // Capture with margin so edge blur samples real surrounding pixels instead of clamping.
+        let pad = 28i32;
+        let cap_w = bw + pad * 2;
+        let cap_h = bh + pad * 2;
+        let raw = match capture_desktop_bgra(screen_x - pad, screen_y - pad, cap_w, cap_h) {
+            Some(buf) => buf,
+            None => {
+                let fallback: CompositionColorBrush = self
+                    .engine
+                    .compositor
+                    .CreateColorBrushWithColor(Rgba::new(22, 26, 38, 0.92).ui())?;
+                self.backdrop.SetBrush(&fallback)?;
+                return Ok(());
+            }
+        };
+
+        // Downsample 2x, run 3-pass separable Gaussian-approx blur (radius=11 @ half-res => sigma ~24px)
+        // + 1.55x saturation vibrancy boost, then crop out the inner panel rect!
+        let dw = (cap_w / 2).max(2) as usize;
+        let dh = (cap_h / 2).max(2) as usize;
+        let mut half = downsample_2x_bgra(&raw, cap_w as usize, cap_h as usize, dw, dh);
+        box_blur_3pass_bgra(&mut half, dw, dh, 11);
+        boost_saturation_bgra(&mut half, 1.55);
+
+        let crop_x = (pad / 2) as usize;
+        let crop_y = (pad / 2) as usize;
+        let out_w = ((bw / 2) as usize).clamp(1, dw.saturating_sub(crop_x));
+        let out_h = ((bh / 2) as usize).clamp(1, dh.saturating_sub(crop_y));
+        let mut cropped = vec![0u8; out_w * out_h * 4];
+        for y in 0..out_h {
+            let src_off = ((y + crop_y) * dw + crop_x) * 4;
+            let dst_off = y * out_w * 4;
+            cropped[dst_off..dst_off + out_w * 4]
+                .copy_from_slice(&half[src_off..src_off + out_w * 4]);
+        }
+
+        let surface = match self.backdrop_surface.as_ref() {
+            Some(s) => {
+                let interop: ICompositionDrawingSurfaceInterop = s.cast()?;
+                unsafe {
+                    interop.Resize(windows::Win32::Foundation::SIZE {
+                        cx: out_w as i32,
+                        cy: out_h as i32,
+                    })?;
+                }
+                s.clone()
+            }
+            None => {
+                let s = self.engine.graphics.CreateDrawingSurface(
+                    Size {
+                        Width: out_w as f32,
+                        Height: out_h as f32,
+                    },
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    DirectXAlphaMode::Premultiplied,
+                )?;
+                brush.SetSurface(&s)?;
+                self.backdrop_surface = Some(s.clone());
+                s
+            }
+        };
+        upload_bgra_surface(&surface, out_w as u32, out_h as u32, &cropped)?;
+        Ok(())
+    }
+
+    pub fn report(&self) -> GlassReport {
+        GlassReport {
+            live_backdrop: self.live_backdrop,
+            corner_radius: self.radius,
         }
     }
 
-    pub fn fill_rect_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, top: u32, bottom: u32) {
+    pub fn resize(&mut self, body_w: i32, body_h: i32, shadow_pad: i32, radius: f32) -> Result<()> {
+        if self.body_w == body_w
+            && self.body_h == body_h
+            && self.shadow_pad == shadow_pad
+            && (self.radius - radius).abs() < 0.1
+        {
+            return Ok(());
+        }
+        self.body_w = body_w;
+        self.body_h = body_h;
+        self.shadow_pad = shadow_pad;
+        self.radius = radius;
+
+        let total_w = (body_w + shadow_pad * 2) as f32;
+        let total_h = (body_h + shadow_pad * 2) as f32;
+        self._root.SetSize(Vector2 {
+            X: total_w,
+            Y: total_h,
+        })?;
+        self.shadow_visual.SetSize(Vector2 {
+            X: total_w,
+            Y: total_h,
+        })?;
+        let offset = Vector3 {
+            X: shadow_pad as f32,
+            Y: shadow_pad as f32,
+            Z: 0.0,
+        };
+        let bsize = Vector2 {
+            X: body_w as f32,
+            Y: body_h as f32,
+        };
+        self.body.SetOffset(offset)?;
+        self.body.SetSize(bsize)?;
+        self.clip_geo.SetSize(bsize)?;
+        self.clip_geo.SetCornerRadius(Vector2 {
+            X: radius,
+            Y: radius,
+        })?;
+        self.backdrop.SetSize(bsize)?;
+        self.tint.SetSize(bsize)?;
+        self.content_visual.SetSize(bsize)?;
+        self.rim_visual.SetOffset(offset)?;
+        self.rim_visual.SetSize(bsize)?;
+        self.rim_geo.SetSize(Vector2 {
+            X: (body_w as f32 - 1.0).max(1.0),
+            Y: (body_h as f32 - 1.0).max(1.0),
+        })?;
+        self.rim_geo.SetCornerRadius(Vector2 {
+            X: (radius - 0.5).max(1.0),
+            Y: (radius - 0.5).max(1.0),
+        })?;
+        if let Some(surface) = self.content_surface.as_ref() {
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            unsafe {
+                interop.Resize(windows::Win32::Foundation::SIZE {
+                    cx: body_w.max(1),
+                    cy: body_h.max(1),
+                })?;
+            }
+        }
+        self.rebuild_shadow()?;
+        Ok(())
+    }
+
+    fn rebuild_shadow(&mut self) -> Result<()> {
+        // Use a compact CompositionNineGridBrush (just ~100x100 px instead of full window size)
+        // for razor-smooth soft ambient + contact drop shadow with almost zero RAM.
+        let reach = self.shadow_pad.max(4) as f32;
+        let corner = self.radius.max(4.0);
+        let inset = (reach + corner).round();
+        let n = (inset * 2.0) as u32 + 2;
+        let half = n as f32 * 0.5;
+        let edge = half - reach;
+        let mut pixels = vec![0u8; (n * n * 4) as usize];
+        for y in 0..n {
+            let py = (y as f32 + 0.5 - half).abs();
+            for x in 0..n {
+                let px = (x as f32 + 0.5 - half).abs();
+                let qx = px - edge + corner;
+                let qy = py - edge + corner;
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+                let soft = (1.0 - (d / reach + 0.10).clamp(0.0, 1.0)).powi(3) * 0.54;
+                let tight = (1.0 - (d / (reach * 0.24)).clamp(0.0, 1.0)).powi(2) * 0.28;
+                let a = ((soft + tight) * 0.85).clamp(0.0, 1.0);
+                let idx = ((y * n + x) * 4) as usize;
+                pixels[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+
+        let s = self.engine.graphics.CreateDrawingSurface(
+            Size {
+                Width: n as f32,
+                Height: n as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        upload_bgra_surface(&s, n, n, &pixels)?;
+        let sb = self.engine.compositor.CreateSurfaceBrushWithSurface(&s)?;
+        sb.SetStretch(CompositionStretch::Fill)?;
+        let nine = self.engine.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(&sb)?;
+        self.shadow_visual.SetBrush(&nine)?;
+        self.shadow_visual.SetOffset(Vector3 {
+            X: 0.0,
+            Y: (reach * 0.16).round(),
+            Z: 0.0,
+        })?;
+        self.shadow_surface = Some(s);
+        Ok(())
+    }
+
+    pub fn paint(&mut self, draw: impl FnOnce(&mut D2dCanvas)) -> Result<()> {
+        let w = self.body_w.max(1);
+        let h = self.body_h.max(1);
+        let surface = match self.content_surface.as_ref() {
+            Some(s) => s.clone(),
+            None => {
+                let s = self.engine.graphics.CreateDrawingSurface(
+                    Size {
+                        Width: w as f32,
+                        Height: h as f32,
+                    },
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    DirectXAlphaMode::Premultiplied,
+                )?;
+                self.content_brush.SetSurface(&s)?;
+                self.content_surface = Some(s.clone());
+                s
+            }
+        };
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        unsafe {
+            let mut at = POINT::default();
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
+            dc.SetDpi(96.0, 96.0);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.SetTransform(&Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: at.x as f32,
+                M32: at.y as f32,
+            });
+            dc.Clear(None);
+            let mut canvas = D2dCanvas {
+                dc: &dc,
+                factory: &self.engine.d2d_factory,
+                dwrite: &self.engine.dwrite,
+                width: w as f32,
+                height: h as f32,
+            };
+            draw(&mut canvas);
+            interop.EndDraw()?;
+        }
+        trim_graphics_memory();
+        Ok(())
+    }
+}
+
+impl Drop for GlassSurface {
+    fn drop(&mut self) {
+        self.content_surface = None;
+        self.shadow_surface = None;
+        self.backdrop_surface = None;
+        ACTIVE_SURFACES.with(|cnt| cnt.set(cnt.get().saturating_sub(1)));
+        release_engine_if_idle();
+    }
+}
+
+fn upload_bgra_surface(
+    surface: &CompositionDrawingSurface,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+) -> Result<()> {
+    let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+    unsafe {
+        let mut at = POINT::default();
+        let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut at)?;
+        dc.SetDpi(96.0, 96.0);
+        dc.SetTransform(&Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: at.x as f32,
+            M32: at.y as f32,
+        });
+        dc.Clear(None);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bmp = dc.CreateBitmap(
+            D2D_SIZE_U { width: w, height: h },
+            Some(pixels.as_ptr() as *const _),
+            w * 4,
+            &props,
+        )?;
+        dc.DrawBitmap(
+            &bmp,
+            Some(&D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w as f32,
+                bottom: h as f32,
+            }),
+            1.0,
+            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+            None,
+            None,
+        );
+        interop.EndDraw()?;
+    }
+    Ok(())
+}
+
+fn capture_desktop_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(HWND::default());
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_invalid() {
+            ReleaseDC(HWND::default(), screen);
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem);
+            ReleaseDC(HWND::default(), screen);
+            return None;
+        };
+        if bmp.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(mem);
+            ReleaseDC(HWND::default(), screen);
+            return None;
+        }
+        let old = SelectObject(mem, bmp);
+        let ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY).is_ok();
+        let out = if ok {
+            let len = (w * h * 4) as usize;
+            let mut buf = vec![0u8; len];
+            std::ptr::copy_nonoverlapping(bits as *const u8, buf.as_mut_ptr(), len);
+            for chunk in buf.chunks_exact_mut(4) {
+                chunk[3] = 255;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(HWND::default(), screen);
+        out
+    }
+}
+
+fn downsample_2x_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy0 = (y * 2).min(sh - 1);
+        let sy1 = (y * 2 + 1).min(sh - 1);
+        for x in 0..dw {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = (x * 2 + 1).min(sw - 1);
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            let dst = (y * dw + x) * 4;
+            for c in 0..3 {
+                let sum = src[i00 + c] as u32
+                    + src[i10 + c] as u32
+                    + src[i01 + c] as u32
+                    + src[i11 + c] as u32;
+                out[dst + c] = (sum >> 2) as u8;
+            }
+            out[dst + 3] = 255;
+        }
+    }
+    out
+}
+
+fn box_blur_3pass_bgra(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    let div = (radius * 2 + 1) as u32;
+    let r = radius as isize;
+    for _ in 0..3 {
+        // Horizontal pass
+        for y in 0..h {
+            let row = y * w;
+            let mut acc = [0u32; 3];
+            for k in -r..=r {
+                let sx = k.clamp(0, w as isize - 1) as usize;
+                let idx = (row + sx) * 4;
+                acc[0] += buf[idx] as u32;
+                acc[1] += buf[idx + 1] as u32;
+                acc[2] += buf[idx + 2] as u32;
+            }
+            for x in 0..w {
+                let out = (row + x) * 4;
+                tmp[out] = (acc[0] / div) as u8;
+                tmp[out + 1] = (acc[1] / div) as u8;
+                tmp[out + 2] = (acc[2] / div) as u8;
+                tmp[out + 3] = 255;
+                let remove_x = (x as isize - r).clamp(0, w as isize - 1) as usize;
+                let add_x = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
+                let ri = (row + remove_x) * 4;
+                let ai = (row + add_x) * 4;
+                for c in 0..3 {
+                    acc[c] = acc[c] + buf[ai + c] as u32 - buf[ri + c] as u32;
+                }
+            }
+        }
+        // Vertical pass
+        for x in 0..w {
+            let mut acc = [0u32; 3];
+            for k in -r..=r {
+                let sy = k.clamp(0, h as isize - 1) as usize;
+                let idx = (sy * w + x) * 4;
+                acc[0] += tmp[idx] as u32;
+                acc[1] += tmp[idx + 1] as u32;
+                acc[2] += tmp[idx + 2] as u32;
+            }
+            for y in 0..h {
+                let out = (y * w + x) * 4;
+                buf[out] = (acc[0] / div) as u8;
+                buf[out + 1] = (acc[1] / div) as u8;
+                buf[out + 2] = (acc[2] / div) as u8;
+                buf[out + 3] = 255;
+                let remove_y = (y as isize - r).clamp(0, h as isize - 1) as usize;
+                let add_y = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
+                let ri = (remove_y * w + x) * 4;
+                let ai = (add_y * w + x) * 4;
+                for c in 0..3 {
+                    acc[c] = acc[c] + tmp[ai + c] as u32 - tmp[ri + c] as u32;
+                }
+            }
+        }
+    }
+}
+
+fn boost_saturation_bgra(buf: &mut [u8], factor: f32) {
+    for px in buf.chunks_exact_mut(4) {
+        let b = px[0] as f32;
+        let g = px[1] as f32;
+        let r = px[2] as f32;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        px[0] = (luma + (b - luma) * factor).clamp(0.0, 255.0).round() as u8;
+        px[1] = (luma + (g - luma) * factor).clamp(0.0, 255.0).round() as u8;
+        px[2] = (luma + (r - luma) * factor).clamp(0.0, 255.0).round() as u8;
+        px[3] = 255;
+    }
+}
+
+// ============================================================================
+// Direct2D + DirectWrite Antialiased Canvas Primitives
+// ============================================================================
+
+pub struct D2dCanvas<'a> {
+    dc: &'a ID2D1DeviceContext,
+    factory: &'a ID2D1Factory1,
+    dwrite: &'a IDWriteFactory,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl<'a> D2dCanvas<'a> {
+    /// Subtle upper-edge glass sheen to give depth without muddying the live blur.
+    pub fn paint_top_sheen(&mut self, dpi: u32) {
+        let sheen_h = scale(52.0, dpi).min(self.height * 0.35);
+        self.fill_rect_vgrad(
+            0.0,
+            0.0,
+            self.width,
+            sheen_h,
+            Rgba::new(226, 236, 255, 0.065),
+            Rgba::new(226, 236, 255, 0.0),
+        );
+    }
+
+    pub fn fill_rect_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, top: Rgba, bottom: Rgba) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
         unsafe {
-            let p1 = PointF { X: x, Y: y };
-            let p2 = PointF { X: x, Y: y + h };
-            let mut brush: *mut GpLineGradient = ptr::null_mut();
-            if GdipCreateLineBrush(&p1, &p2, top, bottom, WrapModeTileFlipXY, &mut brush)
-                == Status(0)
-                && !brush.is_null()
-            {
-                let path = make_round_path(x, y, w, h, 0.0);
-                if !path.is_null() {
-                    let _ = GdipFillPath(self.gp_graphics, brush as *mut GpBrush, path);
-                    let _ = GdipDeletePath(path);
-                }
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top.d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bottom.d2d(),
+                },
+            ];
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                self.dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x, y },
+                endPoint: D2D_POINT_2F { x, y: y + h },
+            };
+            let Ok(brush): Result<ID2D1LinearGradientBrush> =
+                self.dc.CreateLinearGradientBrush(&props, None, &coll)
+            else {
+                return;
+            };
+            self.dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                &brush,
+            );
         }
     }
 
-    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
-        if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 {
+    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 || color.a <= 0.0 {
             return;
         }
         unsafe {
-            let path = make_round_path(x, y, w, h, radius);
-            if path.is_null() {
+            let Ok(brush) = self.dc.CreateSolidColorBrush(&color.d2d(), None) else {
                 return;
-            }
-            let mut brush: *mut GpSolidFill = ptr::null_mut();
-            if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
-                let _ = GdipFillPath(self.gp_graphics, brush as *mut GpBrush, path);
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
-            let _ = GdipDeletePath(path);
+            };
+            let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+            self.dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &brush,
+            );
         }
     }
 
@@ -469,28 +1299,54 @@ impl GlassCanvas {
         w: f32,
         h: f32,
         radius: f32,
-        top: u32,
-        bottom: u32,
+        top: Rgba,
+        bottom: Rgba,
     ) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
         unsafe {
-            let path = make_round_path(x, y, w, h, radius);
-            if path.is_null() {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top.d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bottom.d2d(),
+                },
+            ];
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                self.dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
                 return;
-            }
-            let p1 = PointF { X: x, Y: y };
-            let p2 = PointF { X: x, Y: y + h };
-            let mut brush: *mut GpLineGradient = ptr::null_mut();
-            if GdipCreateLineBrush(&p1, &p2, top, bottom, WrapModeTileFlipXY, &mut brush)
-                == Status(0)
-                && !brush.is_null()
-            {
-                let _ = GdipFillPath(self.gp_graphics, brush as *mut GpBrush, path);
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
-            let _ = GdipDeletePath(path);
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x, y },
+                endPoint: D2D_POINT_2F { x, y: y + h },
+            };
+            let Ok(brush): Result<ID2D1LinearGradientBrush> =
+                self.dc.CreateLinearGradientBrush(&props, None, &coll)
+            else {
+                return;
+            };
+            let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+            self.dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &brush,
+            );
         }
     }
 
@@ -502,70 +1358,86 @@ impl GlassCanvas {
         h: f32,
         radius: f32,
         stroke_width: f32,
-        color: u32,
+        color: Rgba,
     ) {
-        if w <= 0.0 || h <= 0.0 || stroke_width <= 0.0 || (color >> 24) == 0 {
+        if w <= 0.0 || h <= 0.0 || stroke_width <= 0.0 || color.a <= 0.0 {
             return;
         }
         unsafe {
-            let half = stroke_width * 0.5;
-            let path = make_round_path(
-                x + half,
-                y + half,
-                (w - stroke_width).max(0.5),
-                (h - stroke_width).max(0.5),
-                (radius - half).max(0.0),
-            );
-            if path.is_null() {
+            let Ok(brush) = self.dc.CreateSolidColorBrush(&color.d2d(), None) else {
                 return;
-            }
-            let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, stroke_width, UnitPixel, &mut pen) == Status(0)
-                && !pen.is_null()
-            {
-                let _ = GdipDrawPath(self.gp_graphics, pen, path);
-                let _ = GdipDeletePen(pen);
-            }
-            let _ = GdipDeletePath(path);
+            };
+            let half = stroke_width * 0.5;
+            let r = (radius - half).min((w - stroke_width) * 0.5).min((h - stroke_width) * 0.5).max(0.0);
+            self.dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x + half,
+                        top: y + half,
+                        right: x + w - half,
+                        bottom: y + h - half,
+                    },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &brush,
+                stroke_width,
+                None,
+            );
         }
     }
 
-    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        if radius <= 0.0 || (color >> 24) == 0 {
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Rgba) {
+        if radius <= 0.0 || color.a <= 0.0 {
             return;
         }
         unsafe {
-            let mut brush: *mut GpSolidFill = ptr::null_mut();
-            if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
-                let _ = GdipFillEllipse(
-                    self.gp_graphics,
-                    brush as *mut GpBrush,
-                    cx - radius,
-                    cy - radius,
-                    radius * 2.0,
-                    radius * 2.0,
-                );
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
+            let Ok(brush) = self.dc.CreateSolidColorBrush(&color.d2d(), None) else {
+                return;
+            };
+            self.dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
         }
     }
 
-    pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: u32) {
-        if width <= 0.0 || (color >> 24) == 0 {
+    pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Rgba) {
+        if width <= 0.0 || color.a <= 0.0 {
             return;
         }
         unsafe {
-            let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, width, UnitPixel, &mut pen) == Status(0) && !pen.is_null() {
-                let _ = GdipDrawLine(self.gp_graphics, pen, x1, y1, x2, y2);
-                let _ = GdipDeletePen(pen);
-            }
+            let Ok(brush) = self.dc.CreateSolidColorBrush(&color.d2d(), None) else {
+                return;
+            };
+            let style = ID2D1Factory::CreateStrokeStyle(
+                self.factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
+            self.dc.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &brush,
+                width,
+                style.as_ref(),
+            );
         }
     }
 
-    pub fn draw_checkmark(&mut self, x: f32, y: f32, size: f32, color: u32) {
+    pub fn draw_checkmark(&mut self, x: f32, y: f32, size: f32, color: Rgba) {
         let stroke = (size * 0.14).max(1.5);
-        let x1 = x + size * 0.24;
+        let x1 = x + size * 0.23;
         let y1 = y + size * 0.52;
         let x2 = x + size * 0.43;
         let y2 = y + size * 0.72;
@@ -575,16 +1447,16 @@ impl GlassCanvas {
         self.draw_line(x2, y2, x3, y3, stroke, color);
     }
 
-    /// Authentic soundcore Work bean badge with clip, ambient glow, and white state glyph.
+    /// Authentic soundcore Work bean badge with clip, soft ambient glow, and crisp white state glyph.
     pub fn draw_bean_badge(&mut self, x: f32, y: f32, size: f32, tone: &str) {
         let rgb = crate::tray_model::tone_rgb(tone);
-        // Subtle ambient status glow halo behind the bean.
         let body_cx = x + 0.50 * size;
         let body_cy = y + 0.56 * size;
         let body_r = 0.40 * size;
-        self.fill_circle(body_cx, body_cy, body_r * 1.28, rgb_argb(38, rgb));
+        // Ambient halo glow
+        self.fill_circle(body_cx, body_cy, body_r * 1.32, Rgba::hex(rgb, 0.16));
 
-        // Top magnetic clip.
+        // Top magnetic clip
         let clip_w = 0.28 * size;
         let clip_h = 0.20 * size;
         let clip_r = 0.07 * size;
@@ -594,23 +1466,18 @@ impl GlassCanvas {
             clip_w,
             clip_h,
             clip_r,
-            rgb_argb(245, shade_rgb(rgb, 0.72)),
+            Rgba::hex(shade_rgb(rgb, 0.72), 0.96),
         );
 
-        // Main bean body disc with subtle top sheen.
-        self.fill_circle(body_cx, body_cy, body_r, rgb_argb(255, rgb));
-        self.fill_circle(
-            body_cx,
-            body_cy - body_r * 0.18,
-            body_r * 0.74,
-            argb(24, 255, 255, 255),
-        );
+        // Main bean body
+        self.fill_circle(body_cx, body_cy, body_r, Rgba::hex(rgb, 1.0));
+        self.fill_circle(body_cx, body_cy - body_r * 0.18, body_r * 0.72, Rgba::white(0.10));
 
-        // White state glyph inside the bean (matching tray-states.png).
+        // Crisp white state glyph
         let gx = body_cx - body_r;
         let gy = body_cy - body_r;
         let gs = body_r * 2.0;
-        let white = argb(250, 255, 255, 255);
+        let white = Rgba::white(0.98);
         match tone {
             "connect" => {
                 for cx in [0.27f32, 0.50, 0.73] {
@@ -619,7 +1486,7 @@ impl GlassCanvas {
             }
             "wait" => {
                 self.fill_circle(gx + 0.50 * gs, gy + 0.50 * gs, 0.24 * gs, white);
-                self.fill_circle(gx + 0.50 * gs, gy + 0.50 * gs, 0.12 * gs, rgb_argb(255, rgb));
+                self.fill_circle(gx + 0.50 * gs, gy + 0.50 * gs, 0.12 * gs, Rgba::hex(rgb, 1.0));
             }
             "run" => {
                 for (cx, h) in [(0.29f32, 0.30f32), (0.50, 0.52), (0.71, 0.30)] {
@@ -648,7 +1515,6 @@ impl GlassCanvas {
                 self.fill_circle(gx + 0.50 * gs, gy + 0.72 * gs, 0.075 * gs, white);
             }
             _ => {
-                // idle dash
                 let bw = 0.42 * gs;
                 let bh = 0.12 * gs;
                 self.fill_round_rect(
@@ -663,49 +1529,6 @@ impl GlassCanvas {
         }
     }
 
-    pub fn measure_text(&self, text: &str, px: f32, bold: bool) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        unsafe {
-            let font = create_font(px, bold);
-            if font.is_null() {
-                return text.chars().count() as f32 * px * 0.75;
-            }
-            let fmt = create_string_format(TextAlign::Left, true, false);
-            let units = wide_units(text);
-            let layout = RectF {
-                X: 0.0,
-                Y: 0.0,
-                Width: 4096.0,
-                Height: px * 2.5,
-            };
-            let mut bounds = RectF::default();
-            let mut fitted = 0i32;
-            let mut lines = 0i32;
-            let _ = GdipMeasureString(
-                self.gp_graphics,
-                PCWSTR(units.as_ptr()),
-                units.len() as i32,
-                font,
-                &layout,
-                fmt,
-                &mut bounds,
-                &mut fitted,
-                &mut lines,
-            );
-            if !fmt.is_null() {
-                let _ = GdipDeleteStringFormat(fmt);
-            }
-            let _ = GdipDeleteFont(font);
-            bounds.Width
-        }
-    }
-
-    pub fn wrap_lines(&self, text: &str, px: f32, bold: bool, max_width: f32) -> Vec<String> {
-        wrap_text(text, max_width, |s| self.measure_text(s, px, bold))
-    }
-
     pub fn draw_text_line(
         &mut self,
         text: &str,
@@ -715,42 +1538,33 @@ impl GlassCanvas {
         h: f32,
         px: f32,
         bold: bool,
-        color: u32,
+        color: Rgba,
         align: TextAlign,
     ) {
-        if text.is_empty() || w <= 0.0 || h <= 0.0 || (color >> 24) == 0 {
+        if text.is_empty() || w <= 0.0 || h <= 0.0 || color.a <= 0.0 {
             return;
         }
+        let Ok(fmt) = make_text_format(self.dwrite, px, bold, align, true) else {
+            return;
+        };
+        let units: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let font = create_font(px, bold);
-            if font.is_null() {
+            let Ok(brush) = self.dc.CreateSolidColorBrush(&color.d2d(), None) else {
                 return;
-            }
-            let fmt = create_string_format(align, true, true);
-            let mut brush: *mut GpSolidFill = ptr::null_mut();
-            if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
-                let units = wide_units(text);
-                let rect = RectF {
-                    X: x,
-                    Y: y,
-                    Width: w,
-                    Height: h,
-                };
-                let _ = GdipDrawString(
-                    self.gp_graphics,
-                    PCWSTR(units.as_ptr()),
-                    units.len() as i32,
-                    font,
-                    &rect,
-                    fmt,
-                    brush as *const GpBrush,
-                );
-                let _ = GdipDeleteBrush(brush as *mut GpBrush);
-            }
-            if !fmt.is_null() {
-                let _ = GdipDeleteStringFormat(fmt);
-            }
-            let _ = GdipDeleteFont(font);
+            };
+            self.dc.DrawText(
+                &units,
+                &fmt,
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
 
@@ -763,13 +1577,13 @@ impl GlassCanvas {
         line_h: f32,
         px: f32,
         bold: bool,
-        color: u32,
+        color: Rgba,
     ) {
-        for (i, line) in lines.iter().enumerate() {
+        for (idx, line) in lines.iter().enumerate() {
             self.draw_text_line(
                 line,
                 x,
-                y + i as f32 * line_h,
+                y + idx as f32 * line_h,
                 w,
                 line_h,
                 px,
@@ -779,130 +1593,4 @@ impl GlassCanvas {
             );
         }
     }
-
-    /// Blit the premultiplied 32-bit DIB directly onto the destination window HDC.
-    pub fn present(&self, hdc: HDC) {
-        unsafe {
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                self.width,
-                self.height,
-                self.mem_dc,
-                0,
-                0,
-                SRCCOPY,
-            );
-        }
-    }
-}
-
-impl Drop for GlassCanvas {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.gp_graphics.is_null() {
-                let _ = GdipDeleteGraphics(self.gp_graphics);
-                self.gp_graphics = ptr::null_mut();
-            }
-            if !self.gp_bitmap.is_null() {
-                let _ = GdipDisposeImage(self.gp_bitmap as *mut GpImage);
-                self.gp_bitmap = ptr::null_mut();
-            }
-            if !self.mem_dc.is_invalid() {
-                SelectObject(self.mem_dc, self.old_obj);
-                let _ = DeleteObject(self.bitmap);
-                let _ = DeleteDC(self.mem_dc);
-            }
-        }
-    }
-}
-
-/// Measure text and wrap lines without creating a full window-sized DIB.
-pub struct TextMeasurer {
-    canvas: GlassCanvas,
-}
-
-impl TextMeasurer {
-    pub fn new() -> Option<Self> {
-        Some(Self {
-            canvas: GlassCanvas::new(1, 1)?,
-        })
-    }
-
-    pub fn wrap(&self, text: &str, px: f32, bold: bool, max_width: f32) -> Vec<String> {
-        self.canvas.wrap_lines(text, px, bold, max_width)
-    }
-
-    pub fn width(&self, text: &str, px: f32, bold: bool) -> f32 {
-        self.canvas.measure_text(text, px, bold)
-    }
-}
-
-unsafe fn create_font(px: f32, bold: bool) -> *mut GpFont {
-    let family = ui_font_family();
-    if family.is_null() {
-        return ptr::null_mut();
-    }
-    let mut font: *mut GpFont = ptr::null_mut();
-    let style = if bold {
-        FontStyleBold.0
-    } else {
-        FontStyleRegular.0
-    };
-    if GdipCreateFont(family, px.max(6.0), style, UnitPixel, &mut font) == Status(0) {
-        font
-    } else {
-        ptr::null_mut()
-    }
-}
-
-unsafe fn create_string_format(
-    align: TextAlign,
-    single_line: bool,
-    ellipsis: bool,
-) -> *mut GpStringFormat {
-    let mut generic: *mut GpStringFormat = ptr::null_mut();
-    let mut cloned: *mut GpStringFormat = ptr::null_mut();
-    if GdipStringFormatGetGenericTypographic(&mut generic) != Status(0) || generic.is_null() {
-        return ptr::null_mut();
-    }
-    if GdipCloneStringFormat(generic, &mut cloned) != Status(0) || cloned.is_null() {
-        return ptr::null_mut();
-    }
-    let h_align = match align {
-        TextAlign::Left => StringAlignmentNear,
-        TextAlign::Center => StringAlignmentCenter,
-        TextAlign::Right => StringAlignmentFar,
-    };
-    let _ = GdipSetStringFormatAlign(cloned, h_align);
-    let _ = GdipSetStringFormatLineAlign(cloned, StringAlignmentCenter);
-    let mut flags = StringFormatFlagsMeasureTrailingSpaces.0;
-    if single_line {
-        flags |= StringFormatFlagsNoWrap.0;
-    }
-    let _ = GdipSetStringFormatFlags(cloned, flags);
-    if ellipsis {
-        let _ = GdipSetStringFormatTrimming(cloned, StringTrimmingEllipsisCharacter);
-    }
-    cloned
-}
-
-unsafe fn make_round_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> *mut GpPath {
-    let mut path: *mut GpPath = ptr::null_mut();
-    if GdipCreatePath(FillModeWinding, &mut path) != Status(0) || path.is_null() {
-        return ptr::null_mut();
-    }
-    let d = (radius * 2.0).min(w).min(h).max(0.01);
-    let _ = GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    let _ = GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-    let _ = GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    let _ = GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    let _ = GdipClosePathFigure(path);
-    path
-}
-
-#[allow(dead_code)]
-fn _unused_clean() {
-    let _ = GdipDeleteFontFamily;
 }

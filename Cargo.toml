@@ -29,11 +29,19 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 fontdue = "0.9"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_UI_Controls",
     "Win32_Devices_Properties",
     "Win32_Media_Audio",
@@ -44,6 +52,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
@@ -56,7 +67,14 @@ windows = { version = "0.58", features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics_DirectX",
+    "Graphics_Effects",
     "Storage_Streams",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
 ] }
 
 [profile.release]
