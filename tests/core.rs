@@ -67,3 +67,51 @@ fn preview_hint_is_the_full_sentence() {
     assert!(hint.contains("从当前扬声器或耳机播放"));
     assert!(hint.ends_with("不存成文件。"));
 }
+
+#[test]
+fn cleanup_selection_and_delete_follow_v034() {
+    use soundcore_work_mic::recordings_select::*;
+    use soundcore_work_mic::tray_model::RecordingRow;
+    let rows = vec![
+        RecordingRow {
+            file_id: 3,
+            when: "今天 10:00".into(),
+            length: "0:12".into(),
+            duration_ms: 12_000,
+            mic: true,
+            open: false,
+        },
+        RecordingRow {
+            file_id: 2,
+            when: "今天 09:00".into(),
+            length: "0:20".into(),
+            duration_ms: 20_000,
+            mic: false,
+            open: false,
+        },
+        RecordingRow {
+            file_id: 1,
+            when: "今天 08:00".into(),
+            length: "录音中".into(),
+            duration_ms: 0,
+            mic: false,
+            open: true,
+        },
+    ];
+    assert!(can_manage(false, false, false));
+    assert!(!can_manage(true, false, false));
+    let mut checked = std::collections::HashSet::new();
+    toggle_checked(&mut checked, &rows[2]);
+    assert!(checked.is_empty());
+    toggle_checked(&mut checked, &rows[0]);
+    assert_eq!(delete_selected_ids(&rows, &checked), vec![3]);
+    checked = select_all(&rows, &checked);
+    assert_eq!(checked.len(), 2);
+    assert!(!checked.contains(&1));
+    checked = select_mic(&rows);
+    assert_eq!(checked.len(), 1);
+    assert!(checked.contains(&3));
+    assert_eq!(delete_all_ids(&rows), vec![3, 2]);
+    let prompt = soundcore_work_mic::tray_model::delete_prompt(&rows[..2], false);
+    assert!(prompt.contains("确定删除吗？"));
+}

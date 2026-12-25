@@ -10,6 +10,7 @@ pub mod opus;
 pub mod preview;
 pub mod protocol;
 pub mod recording_store;
+pub mod recordings_select;
 pub mod render;
 pub mod selftest;
 pub mod session;

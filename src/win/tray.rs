@@ -147,19 +147,35 @@ impl TrayHandle {
     }
 
     pub fn refresh_recordings(&mut self) {
+        self.run_recordings_job(Vec::new());
+    }
+
+    pub fn delete_recordings(&mut self, file_ids: Vec<u32>) {
+        if self.state != "idle" || file_ids.is_empty() {
+            return;
+        }
+        self.run_recordings_job(file_ids);
+    }
+
+    fn run_recordings_job(&mut self, file_ids: Vec<u32>) {
         if self.state != "idle" {
             return;
         }
-        self.rec_status = "正在连接录音豆…".into();
+        self.rec_status = if file_ids.is_empty() {
+            "正在连接录音豆…".into()
+        } else {
+            "正在删除所选录音…".into()
+        };
         let runtime_status = Arc::new(Mutex::new(String::new()));
         let status_clone = runtime_status.clone();
+        let asked = file_ids.len();
         let result = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             runtime.block_on(run_recordings(
-                Vec::new(),
+                file_ids,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(move |message| {
                     *status_clone.lock().unwrap() = message.to_string();
@@ -169,6 +185,28 @@ impl TrayHandle {
         .join()
         .ok()
         .flatten();
+        if let Some(result) = result.as_ref() {
+            if result.listed {
+                let present: Vec<u32> = result
+                    .recordings
+                    .iter()
+                    .map(|item| item.file_id)
+                    .chain(std::iter::once(result.open_id))
+                    .collect();
+                self.store.gone(&result.deleted);
+                self.store.forget_missing(&present);
+                if asked > 0 {
+                    let left = result
+                        .recordings
+                        .iter()
+                        .filter(|item| item.file_id != result.open_id)
+                        .count();
+                    self.rec_status = crate::tray_model::delete_outcome(asked, result.deleted.len(), left);
+                    self.rec_result = Some(result.clone());
+                    return;
+                }
+            }
+        }
         self.rec_result = result;
         self.rec_status = runtime_status.lock().unwrap().clone();
     }
@@ -195,7 +233,7 @@ fn root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn log_line(line: &str) {
+pub fn log_line(line: &str) {
     let path = root().join("tray.log");
     let _ = std::fs::OpenOptions::new()
         .create(true)

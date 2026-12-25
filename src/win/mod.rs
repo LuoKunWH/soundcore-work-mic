@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod ble;
+pub mod glass;
 pub mod live;
 pub mod mic;
 pub mod tray;

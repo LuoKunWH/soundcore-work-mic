@@ -2,31 +2,35 @@
 
 #![cfg(windows)]
 
+use crate::recordings_select::{
+    can_manage, delete_all_ids, delete_selected_ids, retain_selectable, select_all, select_mic,
+    selected_rows, toggle_checked,
+};
 use crate::tray_instance::PANEL_CLASS;
-use crate::tray_model::{state_view, Notice, RecordingRow, TITLE};
+use crate::tray_model::{
+    delete_prompt, preview_hint, state_view, Notice, RecordingRow, STEPS, TITLE,
+};
 use crate::version;
+use crate::win::glass::{apply_glass, Surface};
 use crate::win::tray::TrayHandle;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMSBT_TRANSIENTWINDOW,
-};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK,
-    FW_BOLD, FW_NORMAL, HBRUSH, HFONT, PAINTSTRUCT, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, IDC_ARROW, MSG, SWP_NOZORDER,
-    SW_SHOW, WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, IDC_ARROW, IDYES,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
+
+const PANEL_W: i32 = 300;
+const PANEL_H: i32 = 348;
+const REC_W: i32 = 380;
+const REC_H: i32 = 520;
 
 #[derive(Clone)]
 pub struct PanelModel {
@@ -36,90 +40,6 @@ pub struct PanelModel {
     pub mic: String,
     pub default_mic: String,
     pub auto_clean: bool,
-}
-
-pub fn apply_glass(hwnd: HWND) {
-    unsafe {
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const _,
-            4,
-        );
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            4,
-        );
-        let backdrop = DWMSBT_TRANSIENTWINDOW;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const _,
-            4,
-        );
-    }
-}
-
-fn font(size: i32, bold: bool) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            w!("Microsoft YaHei UI"),
-        )
-    }
-}
-
-fn text(hdc: windows::Win32::Graphics::Gdi::HDC, font: HFONT, value: &str, rect: RECT, color: u32) {
-    unsafe {
-        let old = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(color));
-        let mut wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut rect = rect;
-        DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rect,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-        );
-        SelectObject(hdc, old);
-    }
-}
-
-fn text_wrap(hdc: windows::Win32::Graphics::Gdi::HDC, font: HFONT, value: &str, rect: RECT, color: u32) {
-    unsafe {
-        let old = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(color));
-        let mut wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut rect = rect;
-        DrawTextW(hdc, &mut wide, &mut rect, DT_WORDBREAK | DT_END_ELLIPSIS);
-        SelectObject(hdc, old);
-    }
-}
-
-fn fill(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: u32) {
-    unsafe {
-        let brush = CreateSolidBrush(COLORREF(color));
-        FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(brush);
-    }
 }
 
 pub struct PanelWindow {
@@ -137,25 +57,30 @@ impl PanelWindow {
         });
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 PCWSTR(wide(PANEL_CLASS).as_ptr()),
                 w!("录音豆麦克风"),
                 WS_POPUP | WS_VISIBLE,
                 x,
                 y,
-                280,
-                330,
+                PANEL_W,
+                PANEL_H,
                 None,
                 None,
                 GetModuleHandleW(None).unwrap_or_default(),
                 None,
             )
             .unwrap_or_default();
-            apply_glass(hwnd);
-            ShowWindow(hwnd, SW_SHOW);
+            let report = apply_glass(hwnd, PANEL_W, PANEL_H);
+            crate::win::tray::log_line(&format!(
+                "panel glass backdrop={} frame={}",
+                report.system_backdrop, report.frame_extended
+            ));
+            paint_panel(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
-                TranslateMessage(&msg);
+                let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             let cmd = PANEL_STATE
@@ -183,6 +108,8 @@ struct RecState {
     owner: Arc<Mutex<TrayHandle>>,
     rows: Vec<RecordingRow>,
     status: String,
+    checked: HashSet<u32>,
+    bridging: bool,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -193,11 +120,10 @@ fn register(name: &str, proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM
     unsafe {
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: proc,
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR::default()),
-            hbrBackground: HBRUSH::default(),
             lpszClassName: PCWSTR(wide(name).as_ptr()),
             ..Default::default()
         };
@@ -205,91 +131,115 @@ fn register(name: &str, proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM
     }
 }
 
+fn paint_glass_base(surface: &mut Surface) {
+    surface.fill_round(0, 0, surface.width, surface.height, 16, [18, 20, 28, 176]);
+    surface.stroke_round(0, 0, surface.width, surface.height, 16, [255, 255, 255, 96]);
+}
+
+fn paint_panel(hwnd: HWND) {
+    let model = PANEL_STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|state| state.model.clone())
+        .unwrap_or(PanelModel {
+            state: "idle".into(),
+            notice: None,
+            elapsed: String::new(),
+            mic: String::new(),
+            default_mic: String::new(),
+            auto_clean: true,
+        });
+    let view = state_view(&model.state);
+    let (tone, headline, hint) = if model.state == "idle" {
+        if let Some(notice) = model.notice.as_ref().filter(|item| item.sticky) {
+            (notice.tone.as_str(), notice.title.as_str(), notice.body.as_str())
+        } else {
+            (view.tone, view.headline, view.hint)
+        }
+    } else {
+        (view.tone, view.headline, view.hint)
+    };
+    let rgb = crate::tray_model::tone_rgb(tone);
+    let tone_color = [
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        255,
+    ];
+    let mut surface = Surface::new(PANEL_W, PANEL_H);
+    paint_glass_base(&mut surface);
+    surface.fill_round(16, 16, 28, 28, 14, tone_color);
+    surface.text(TITLE, 54, 18, 13.0, [210, 214, 224, 255]);
+    surface.text(&version::label(false), 168, 16, 11.0, [150, 156, 170, 255]);
+    surface.text(headline, 54, 36, 16.0, [255, 255, 255, 255]);
+    for index in 0..3 {
+        let color = if (index as i32) < view.step {
+            tone_color
+        } else {
+            [70, 74, 86, 255]
+        };
+        surface.fill_round(16 + index * 90, 64, 82, 4, 2, color);
+        surface.text(
+            STEPS[index as usize],
+            16 + index * 90,
+            72,
+            12.0,
+            if (index as i32) < view.step {
+                [255, 255, 255, 255]
+            } else {
+                [150, 156, 170, 255]
+            },
+        );
+    }
+    surface.text_wrapped(hint, 16, 100, 12.0, (PANEL_W - 32) as f32, 16, [198, 202, 214, 255]);
+    let button = if view.button_primary {
+        [47, 107, 255, 230]
+    } else {
+        [56, 60, 74, 220]
+    };
+    surface.fill_round(16, 136, PANEL_W - 32, 32, 8, button);
+    surface.text(view.button, 110, 144, 14.0, [255, 255, 255, 255]);
+    surface.text("麦克风", 16, 184, 13.0, [198, 202, 214, 255]);
+    surface.fill_round(116, 178, 168, 28, 8, [50, 54, 68, 220]);
+    let bean_on = model.mic == "bean";
+    if bean_on {
+        surface.fill_round(118, 180, 82, 24, 6, [90, 96, 112, 230]);
+    } else {
+        surface.fill_round(202, 180, 80, 24, 6, [90, 96, 112, 230]);
+    }
+    surface.text("录音豆", 132, 184, 12.0, [255, 255, 255, 255]);
+    surface.text("系统麦克风", 196, 184, 12.0, [198, 202, 214, 255]);
+    surface.text("当前默认录音设备", 16, 216, 12.0, [160, 166, 180, 255]);
+    surface.text_wrapped(
+        &model.default_mic,
+        16,
+        234,
+        13.0,
+        (PANEL_W - 32) as f32,
+        16,
+        [255, 255, 255, 255],
+    );
+    surface.text("停后删录音", 16, 268, 13.0, [198, 202, 214, 255]);
+    surface.fill_round(116, 262, 168, 28, 8, [50, 54, 68, 220]);
+    if model.auto_clean {
+        surface.fill_round(118, 264, 82, 24, 6, [90, 96, 112, 230]);
+    } else {
+        surface.fill_round(202, 264, 80, 24, 6, [90, 96, 112, 230]);
+    }
+    surface.text("开", 148, 268, 12.0, [255, 255, 255, 255]);
+    surface.text("关", 224, 268, 12.0, [198, 202, 214, 255]);
+    surface.text("整理录音", 28, 312, 12.0, [198, 202, 214, 255]);
+    surface.text("声音设置", 118, 312, 12.0, [198, 202, 214, 255]);
+    surface.text("退出", 230, 312, 12.0, [198, 202, 214, 255]);
+    surface.present(hwnd);
+}
+
 unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rect = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rect);
-            fill(hdc, rect, 0x001C1412);
-            let model = PANEL_STATE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|state| state.model.clone())
-                .unwrap_or(PanelModel {
-                    state: "idle".into(),
-                    notice: None,
-                    elapsed: String::new(),
-                    mic: String::new(),
-                    default_mic: String::new(),
-                    auto_clean: true,
-                });
-            let view = state_view(&model.state);
-            let title_font = font(13, false);
-            let head_font = font(16, true);
-            let body_font = font(13, false);
-            text(hdc, title_font, TITLE, RECT { left: 52, top: 12, right: 180, bottom: 30 }, 0x00D6D2C8);
-            text(
-                hdc,
-                title_font,
-                &version::label(false),
-                RECT { left: 150, top: 12, right: 268, bottom: 30 },
-                0x00A8A296,
-            );
-            text(hdc, head_font, view.headline, RECT { left: 52, top: 30, right: 268, bottom: 52 }, 0x00FFFFFF);
-            text_wrap(hdc, body_font, view.hint, RECT { left: 16, top: 70, right: 264, bottom: 110 }, 0x00D6D2C8);
-            fill(hdc, RECT { left: 16, top: 118, right: 264, bottom: 150 }, 0x00FF6B2F);
-            text(hdc, body_font, view.button, RECT { left: 16, top: 118, right: 264, bottom: 150 }, 0x00FFFFFF);
-            text(hdc, body_font, "麦克风", RECT { left: 16, top: 160, right: 90, bottom: 186 }, 0x00D6D2C8);
-            text(hdc, body_font, "录音豆", RECT { left: 100, top: 160, right: 170, bottom: 186 }, 0x00FFFFFF);
-            text(
-                hdc,
-                body_font,
-                "系统麦克风",
-                RECT { left: 176, top: 160, right: 264, bottom: 186 },
-                0x00D6D2C8,
-            );
-            text(
-                hdc,
-                body_font,
-                "当前默认录音设备",
-                RECT { left: 16, top: 192, right: 264, bottom: 210 },
-                0x00A8A296,
-            );
-            text_wrap(
-                hdc,
-                body_font,
-                &model.default_mic,
-                RECT { left: 16, top: 210, right: 264, bottom: 246 },
-                0x00FFFFFF,
-            );
-            text(
-                hdc,
-                body_font,
-                "停后删录音",
-                RECT { left: 16, top: 238, right: 100, bottom: 264 },
-                0x00D6D2C8,
-            );
-            text(
-                hdc,
-                body_font,
-                if model.auto_clean { "开" } else { "关" },
-                RECT { left: 120, top: 238, right: 180, bottom: 264 },
-                0x00FFFFFF,
-            );
-            text(
-                hdc,
-                body_font,
-                "整理录音    声音设置    退出",
-                RECT { left: 16, top: 286, right: 264, bottom: 314 },
-                0x00D6D2C8,
-            );
-            let _ = DeleteObject(title_font);
-            let _ = DeleteObject(head_font);
-            let _ = DeleteObject(body_font);
-            let _ = EndPaint(hwnd, &ps);
+            paint_panel(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -297,25 +247,25 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
             let mut state = PANEL_STATE.lock().unwrap();
             if let Some(panel) = state.as_mut() {
-                if (118..150).contains(&y) {
+                if (136..168).contains(&y) {
                     if panel.model.state == "idle" {
                         panel.owner.lock().unwrap().start();
                     } else {
                         panel.owner.lock().unwrap().stop();
                     }
                     panel.model = panel.owner.lock().unwrap().panel_model();
-                } else if (160..186).contains(&y) && x >= 100 {
-                    let target = if x < 176 { "bean" } else { "system" };
+                } else if (178..206).contains(&y) && x >= 116 {
+                    let target = if x < 200 { "bean" } else { "system" };
                     panel.owner.lock().unwrap().switch_mic(target);
                     panel.model = panel.owner.lock().unwrap().panel_model();
-                } else if (238..264).contains(&y) && x >= 110 {
+                } else if (262..290).contains(&y) && x >= 116 {
                     let next = !panel.model.auto_clean;
                     panel.owner.lock().unwrap().set_auto_clean(next);
                     panel.model = panel.owner.lock().unwrap().panel_model();
-                } else if (286..314).contains(&y) {
+                } else if (304..336).contains(&y) {
                     panel.cmd = if x < 100 {
                         "recordings".into()
-                    } else if x < 190 {
+                    } else if x < 200 {
                         "settings".into()
                     } else {
                         "exit".into()
@@ -323,6 +273,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     let _ = DestroyWindow(hwnd);
                 }
             }
+            paint_panel(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -333,34 +284,129 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+fn reload_recordings(state: &mut RecState) {
+    let owner = state.owner.lock().unwrap();
+    state.rows = owner.recording_rows();
+    state.status = owner.recording_status();
+    state.bridging = owner.state != "idle";
+    drop(owner);
+    retain_selectable(&state.rows, &mut state.checked);
+}
+
+fn paint_recordings(hwnd: HWND) {
+    let snapshot = REC_STATE.lock().unwrap().as_ref().map(|state| {
+        (
+            state.rows.clone(),
+            state.status.clone(),
+            state.checked.clone(),
+            state.bridging,
+        )
+    });
+    let mut surface = Surface::new(REC_W, REC_H);
+    paint_glass_base(&mut surface);
+    surface.text("豆里的录音", 16, 16, 16.0, [255, 255, 255, 255]);
+    surface.fill_round(REC_W - 80, 14, 64, 28, 8, [56, 60, 74, 220]);
+    surface.text("刷新", REC_W - 64, 20, 13.0, [255, 255, 255, 255]);
+    if let Some((rows, status, checked, bridging)) = snapshot {
+        let idle = can_manage(bridging, false, false);
+        surface.text_wrapped(&status, 16, 50, 12.0, (REC_W - 32) as f32, 16, [198, 202, 214, 255]);
+        surface.fill_round(16, 78, REC_W - 32, 250, 10, [28, 32, 44, 140]);
+        for (index, row) in rows.iter().take(7).enumerate() {
+            let y = 88 + index as i32 * 34;
+            if row.open {
+                surface.fill_round(28, y + 8, 16, 16, 3, [70, 74, 86, 220]);
+            } else if checked.contains(&row.file_id) {
+                surface.fill_round(28, y + 8, 16, 16, 3, [47, 107, 255, 230]);
+            } else {
+                surface.stroke_round(28, y + 8, 16, 16, 3, [180, 186, 198, 255]);
+            }
+            surface.text(&row.when, 54, y + 8, 13.0, [255, 255, 255, 255]);
+            surface.text(&row.length, 170, y + 8, 12.0, [198, 202, 214, 255]);
+            if !row.open {
+                surface.fill_round(250, y + 6, 40, 22, 6, [56, 60, 74, 220]);
+                surface.text("播放", 256, y + 10, 12.0, [255, 255, 255, 255]);
+            }
+            if row.mic {
+                surface.fill_round(300, y + 6, 50, 20, 10, [31, 170, 89, 230]);
+                surface.text("麦克风", 306, y + 9, 11.0, [255, 255, 255, 255]);
+            } else if row.open {
+                surface.fill_round(300, y + 6, 54, 20, 10, [245, 159, 10, 230]);
+                surface.text("正在录", 306, y + 9, 11.0, [255, 255, 255, 255]);
+            }
+        }
+        surface.text_wrapped(
+            preview_hint(),
+            16,
+            338,
+            12.0,
+            (REC_W - 32) as f32,
+            16,
+            [160, 166, 180, 255],
+        );
+        let tool = if idle { [56, 60, 74, 220] } else { [40, 44, 54, 180] };
+        surface.fill_round(16, 400, 52, 28, 8, tool);
+        surface.text("全选", 26, 406, 12.0, [255, 255, 255, 255]);
+        surface.fill_round(76, 400, 108, 28, 8, tool);
+        surface.text("选麦克风录的", 86, 406, 12.0, [255, 255, 255, 255]);
+        let delete_label = if checked.is_empty() {
+            "删除所选".to_string()
+        } else {
+            format!("删除所选（{}）", checked.len())
+        };
+        surface.fill_round(REC_W - 120, 400, 104, 28, 8, [47, 107, 255, 230]);
+        surface.text(&delete_label, REC_W - 112, 406, 12.0, [255, 255, 255, 255]);
+        surface.fill_round(16, 440, REC_W - 32, 32, 8, [229, 72, 77, 230]);
+        surface.text("一键清理全部录音", 110, 448, 13.0, [255, 255, 255, 255]);
+    }
+    surface.present(hwnd);
+}
+
+fn confirm_delete(hwnd: HWND, text: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(wide(text).as_ptr()),
+            w!("删除录音"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
 pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
     register("KunSoundcoreWorkMicRecordings", Some(recordings_proc));
-    let rows = owner.lock().unwrap().recording_rows();
-    let status = owner.lock().unwrap().recording_status();
-    REC_STATE.lock().unwrap().replace(RecState {
+    let mut state = RecState {
         owner: owner.clone(),
-        rows,
-        status,
-    });
+        rows: Vec::new(),
+        status: String::new(),
+        checked: HashSet::new(),
+        bridging: false,
+    };
+    reload_recordings(&mut state);
+    REC_STATE.lock().unwrap().replace(state);
     unsafe {
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             PCWSTR(wide("KunSoundcoreWorkMicRecordings").as_ptr()),
             w!("豆里的录音"),
             WS_POPUP | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            380,
-            520,
+            REC_W,
+            REC_H,
             None,
             None,
             GetModuleHandleW(None).unwrap_or_default(),
             None,
         )
         .unwrap_or_default();
-        apply_glass(hwnd);
-        let _ = SetWindowPos(hwnd, None, 240, 120, 380, 520, SWP_NOZORDER);
-        ShowWindow(hwnd, SW_SHOW);
+        let report = apply_glass(hwnd, REC_W, REC_H);
+        crate::win::tray::log_line(&format!(
+            "recordings glass backdrop={} frame={}",
+            report.system_backdrop, report.frame_extended
+        ));
+        let _ = SetWindowPos(hwnd, None, 240, 120, REC_W, REC_H, SWP_NOZORDER);
+        paint_recordings(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
     }
 }
 
@@ -371,82 +417,26 @@ unsafe extern "system" fn recordings_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rect = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rect);
-            fill(hdc, rect, 0x001C1412);
-            let title_font = font(16, true);
-            let body_font = font(13, false);
-            text(
-                hdc,
-                title_font,
-                "豆里的录音",
-                RECT { left: 16, top: 12, right: 240, bottom: 40 },
-                0x00FFFFFF,
-            );
-            let state = REC_STATE.lock().unwrap();
-            if let Some(state) = state.as_ref() {
-                text_wrap(
-                    hdc,
-                    body_font,
-                    &state.status,
-                    RECT { left: 16, top: 44, right: 364, bottom: 76 },
-                    0x00D6D2C8,
-                );
-                for (index, row) in state.rows.iter().take(8).enumerate() {
-                    let top = 80 + index as i32 * 34;
-                    let label = format!("{}  {}{}", row.when, row.length, if row.mic { "  麦克风" } else { "" });
-                    text(
-                        hdc,
-                        body_font,
-                        &label,
-                        RECT { left: 16, top, right: 300, bottom: top + 28 },
-                        0x00FFFFFF,
-                    );
-                    if !row.open {
-                        text(
-                            hdc,
-                            body_font,
-                            "播放",
-                            RECT { left: 310, top, right: 360, bottom: top + 28 },
-                            0x00FF6B2F,
-                        );
-                    }
-                }
-            }
-            text_wrap(
-                hdc,
-                body_font,
-                crate::tray_model::preview_hint(),
-                RECT { left: 16, top: 368, right: 364, bottom: 424 },
-                0x00A8A296,
-            );
-            text(
-                hdc,
-                body_font,
-                "刷新",
-                RECT { left: 300, top: 12, right: 360, bottom: 40 },
-                0x00FFFFFF,
-            );
-            let _ = DeleteObject(title_font);
-            let _ = DeleteObject(body_font);
-            let _ = EndPaint(hwnd, &ps);
+            paint_recordings(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
-            if (12..40).contains(&y) && x >= 300 {
-                if let Some(state) = REC_STATE.lock().unwrap().as_ref() {
+            let mut guard = REC_STATE.lock().unwrap();
+            if let Some(state) = guard.as_mut() {
+                let idle = can_manage(state.bridging, false, false);
+                if (14..42).contains(&y) && x >= REC_W - 80 {
                     state.owner.lock().unwrap().refresh_recordings();
-                }
-            } else if (80..360).contains(&y) {
-                let index = ((y - 80) / 34) as usize;
-                if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
-                    if let Some(row) = state.rows.get(index) {
-                        if !row.open {
+                    reload_recordings(state);
+                } else if idle && (88..326).contains(&y) {
+                    let index = ((y - 88) / 34) as usize;
+                    if let Some(row) = state.rows.get(index).cloned() {
+                        if (28..48).contains(&x) {
+                            toggle_checked(&mut state.checked, &row);
+                        } else if !row.open {
                             state
                                 .owner
                                 .lock()
@@ -454,16 +444,39 @@ unsafe extern "system" fn recordings_proc(
                                 .preview(row.file_id, row.duration_ms);
                         }
                     }
+                } else if idle && (400..428).contains(&y) {
+                    if (16..68).contains(&x) {
+                        state.checked = select_all(&state.rows, &state.checked);
+                    } else if (76..184).contains(&x) {
+                        state.checked = select_mic(&state.rows);
+                    } else if x >= REC_W - 120 {
+                        let chosen: Vec<RecordingRow> = selected_rows(&state.rows, &state.checked)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        let ids = delete_selected_ids(&state.rows, &state.checked);
+                        if !ids.is_empty() && confirm_delete(hwnd, &delete_prompt(&chosen, false)) {
+                            state.owner.lock().unwrap().delete_recordings(ids);
+                            state.checked.clear();
+                            reload_recordings(state);
+                        }
+                    }
+                } else if idle && (440..472).contains(&y) {
+                    let rows: Vec<RecordingRow> =
+                        state.rows.iter().filter(|row| !row.open).cloned().collect();
+                    let ids = delete_all_ids(&state.rows);
+                    if !ids.is_empty() && confirm_delete(hwnd, &delete_prompt(&rows, true)) {
+                        state.owner.lock().unwrap().delete_recordings(ids);
+                        state.checked.clear();
+                        reload_recordings(state);
+                    }
                 }
             }
+            drop(guard);
+            paint_recordings(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
-
-#[allow(dead_code)]
-fn _center() {
-    let _ = DT_CENTER;
 }
