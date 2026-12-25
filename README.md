@@ -4,6 +4,31 @@
 
 这不是安克 / soundcore 的官方软件。程序不会把声音存到电脑，不会转写，也不会改系统默认扬声器。默认麦克风会在开始传声时自动切到录音豆、停止桥接后自动切回原来的麦克风，你也可以在面板里手动切换。
 
+## Rust 重写构建
+
+这一分支把托盘程序改成 Rust。行为对照已发布的 v0.3.4（提交 `6896291af8e6cb363d47cf99570836c93f22974b`）。控制面板会多显示一行当前默认录音设备名称，这一行只显示、不切换。
+
+在已安装 Rust 的机器上：
+
+```powershell
+cargo build --release
+```
+
+Windows 目标需要能链接 Opus。交叉编译示例：
+
+```bash
+# 先准备 Windows 用的静态 libopus，再：
+OPUS_LIB_DIR=/path/to/opus/lib cargo build --release --target x86_64-pc-windows-gnu
+```
+
+生成的程序是 `target/release/soundcore-work-mic.exe`（或对应 target 目录）。把 `tray_icons` 放在程序旁边。官方 VB-CABLE 仍需自行安装，本仓库不附带。
+
+离线自检不会打开蓝牙：
+
+```bash
+cargo run -- --self-test
+```
+
 ## 运行环境
 
 已在下面的环境里实际跑通。实时传声的声音能进 `CABLE Output`；试听在同一固件上从当前扬声器听到，不进 `CABLE Input`：
