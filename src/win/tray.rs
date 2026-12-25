@@ -7,82 +7,134 @@ use crate::preview::{preview_allowed, PreviewControl};
 use crate::recording_store::{RecordingStore, FILE_NAME};
 use crate::session::RecordingsResult;
 use crate::tray_instance::{
-    second_launch, MUTEX_NAME, PANEL_CLASS, SHOWN, START, UNREACHABLE, UNREACHABLE_MESSAGE,
-    WINDOW_CLASS,
+    await_panel, second_launch, show_panel, signal_answered, MUTEX_NAME, PANEL_CLASS,
+    PANEL_WAIT_S, FIND_PAUSE_S, SHOWN, SIGNAL_TIMEOUT_MS, START, TASKBAR_MESSAGE, UNREACHABLE,
+    UNREACHABLE_MESSAGE, WINDOW_CLASS, WM_OPEN_PANEL, WM_RAISE, WM_SHOW,
 };
-use crate::tray_model::{interpret, recording_rows, tooltip, Notice, RecordingRow, TITLE};
+use crate::tray_model::{
+    format_elapsed, interpret, recording_rows, started, tooltip, Notice, RecordingRow, TITLE,
+};
 use crate::version;
 use crate::win::mic;
-use crate::win::ui::{show_recordings, PanelModel, PanelWindow};
+use crate::win::ui::{
+    close_recordings, hide_toast, panel_open, refresh_panel, show_recordings, show_toast,
+    PanelModel,
+};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassExW, TranslateMessage,
-    HICON, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONINFORMATION, MSG, WM_APP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, LoadIconW, LoadImageW,
+    MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_LOADFROMFILE, MB_ICONINFORMATION, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, WM_APP,
     WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
 const WM_DONE: u32 = WM_APP + 3;
+const WM_RECORDINGS: u32 = WM_APP + 4;
+const TRAY_CLICK_GUARD: Duration = Duration::from_millis(400);
 
 pub struct TrayHandle {
     pub state: String,
     pub notice: Option<Notice>,
     pub default_mic: String,
     pub mic: String,
-    pub store: RecordingStore,
+    pub store: Arc<Mutex<RecordingStore>>,
     pub rec_result: Option<RecordingsResult>,
     pub rec_status: String,
+    pub rec_busy: bool,
+    system_mic: String,
+    run_started: Option<Instant>,
     stop: Arc<AtomicBool>,
     previewing: Arc<AtomicBool>,
     preview_ctrl: Arc<Mutex<Option<Arc<PreviewControl>>>>,
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    preview_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     hwnd: isize,
 }
 
 impl TrayHandle {
     pub fn panel_model(&mut self) -> PanelModel {
-        if let Some(mics) = mic::read() {
-            self.default_mic = mics.default_name();
-            self.mic = mics.current().to_string();
+        self.read_mics();
+        let elapsed = if self.state == "running" {
+            self.run_started
+                .map(|started| format_elapsed(started.elapsed().as_secs_f64()))
+                .unwrap_or_default()
         } else {
-            self.default_mic = mic::default_recording_name();
-        }
+            String::new()
+        };
         PanelModel {
             state: self.state.clone(),
             notice: self.notice.clone(),
-            elapsed: String::new(),
+            elapsed,
             mic: self.mic.clone(),
             default_mic: self.default_mic.clone(),
-            auto_clean: STORE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|store| store.lock().unwrap().enabled())
-                .unwrap_or_else(|| self.store.enabled()),
+            auto_clean: self.store.lock().unwrap().enabled(),
+        }
+    }
+
+    fn read_mics(&mut self) {
+        if let Some(mics) = mic::read() {
+            self.default_mic = mics.default_name();
+            self.mic = mics.current().to_string();
+            if self.mic == "system" {
+                self.system_mic = mics.default_id.clone();
+            }
+        } else {
+            self.default_mic = mic::default_recording_name();
         }
     }
 
     pub fn start(&mut self) {
-        if self.state != "idle" {
+        if self.previewing() {
+            show_toast(&Notice {
+                tone: "connect".into(),
+                title: "正在试听录音".into(),
+                body: "点窗口里的「停止」，或等它播完，再开始桥接。".into(),
+                state: None,
+                toast: true,
+                sticky: false,
+            });
             return;
         }
+        if self.rec_busy {
+            show_toast(&Notice {
+                tone: "connect".into(),
+                title: "正在整理录音".into(),
+                body: "等这一步做完再开始桥接。".into(),
+                state: None,
+                toast: true,
+                sticky: false,
+            });
+            return;
+        }
+        if self.state != "idle" {
+            show_toast(&crate::tray_model::busy());
+            return;
+        }
+        self.notice = None;
+        hide_toast();
         self.state = "starting".into();
         self.stop.store(false, Ordering::SeqCst);
         let stop = self.stop.clone();
         let hwnd = self.hwnd;
-        let store = STORE.lock().unwrap().clone();
-        thread::spawn(move || {
+        let store = self.store.clone();
+        let worker = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -93,59 +145,86 @@ impl TrayHandle {
                 Arc::new(move |message| {
                     post_status(status_hwnd, message);
                 }),
-                store,
+                Some(store),
                 Arc::new(|line| log_line(line)),
             ));
             unsafe {
                 let _ = PostMessageW(HWND(hwnd as *mut _), WM_DONE, WPARAM(code as usize), LPARAM(0));
             }
         });
+        *self.worker.lock().unwrap() = Some(worker);
+        refresh_tray();
     }
 
     pub fn stop(&mut self) {
+        if self.state == "idle" {
+            show_toast(&crate::tray_model::not_running());
+            return;
+        }
         self.stop.store(true, Ordering::SeqCst);
         self.state = "stopping".into();
+        hide_toast();
+        refresh_tray();
     }
 
     pub fn switch_mic(&mut self, target: &str) {
+        self.switch_mic_inner(target, true);
+    }
+
+    fn switch_mic_inner(&mut self, target: &str, manual: bool) {
+        self.read_mics();
         let Some(mics) = mic::read() else {
             return;
         };
+        if mics.current() == target {
+            self.panel_model();
+            return;
+        }
         let endpoint = if target == "bean" {
             mics.bean().cloned()
         } else {
-            mics.system("").cloned()
+            mics.system(&self.system_mic).cloned()
         };
-        if let Some(endpoint) = endpoint {
-            let _ = mic::set_default(&endpoint.id);
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        let ok = mic::set_default(&endpoint.id);
+        log_line(&format!("mic switch target={target} manual={manual} ok={ok}"));
+        self.read_mics();
+        if !ok && manual {
+            open_sound_settings();
         }
-        self.panel_model();
     }
 
     pub fn set_auto_clean(&mut self, value: bool) {
-        self.store.set_enabled(value);
-        if let Some(store) = STORE.lock().unwrap().as_ref() {
-            store.lock().unwrap().set_enabled(value);
-        }
+        self.store.lock().unwrap().set_enabled(value);
+        log_line(&format!("auto clean={}", if value { "on" } else { "off" }));
     }
 
     pub fn recording_rows(&self) -> Vec<RecordingRow> {
         match &self.rec_result {
-            Some(result) if result.listed => {
-                recording_rows(&result.recordings, result.open_id, &self.store.pending(), None)
-            }
+            Some(result) if result.listed => recording_rows(
+                &result.recordings,
+                result.open_id,
+                &self.store.lock().unwrap().pending(),
+                None,
+            ),
             _ => Vec::new(),
         }
     }
 
+    pub fn recordings_listed(&self) -> bool {
+        self.rec_result.as_ref().map(|result| result.listed).unwrap_or(false)
+    }
+
     pub fn recording_status(&self) -> String {
-        if self.state != "idle" {
-            "正在桥接。先在面板里点「停止桥接」，再来整理或试听。".into()
-        } else if self.rec_status.is_empty() {
-            "连接录音豆后在这里列出录音".into()
-        } else {
-            self.rec_status.clone()
-        }
+        crate::tray_model::recordings_summary(
+            self.state != "idle",
+            self.rec_busy,
+            self.recordings_listed(),
+            &self.rec_status,
+            &self.recording_rows(),
+        )
     }
 
     pub fn previewing(&self) -> bool {
@@ -167,61 +246,94 @@ impl TrayHandle {
     }
 
     fn run_recordings_job(&mut self, file_ids: Vec<u32>) {
-        if self.state != "idle" || self.previewing() {
+        if self.rec_busy || self.state != "idle" || self.previewing() {
             return;
         }
-        self.rec_status = if file_ids.is_empty() {
-            "正在连接录音豆…".into()
-        } else {
-            "正在删除所选录音…".into()
-        };
-        let runtime_status = Arc::new(Mutex::new(String::new()));
-        let status_clone = runtime_status.clone();
-        let asked = file_ids.len();
-        let result = thread::spawn(move || {
+        self.rec_busy = true;
+        REC_ASKED.store(file_ids.len() as u32, Ordering::SeqCst);
+        self.rec_status = "正在连接录音豆…".into();
+        let hwnd = self.hwnd;
+        thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(run_recordings(
+            let status_hwnd = hwnd;
+            let result = runtime.block_on(run_recordings(
                 file_ids,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(move |message| {
-                    *status_clone.lock().unwrap() = message.to_string();
+                    *REC_LIVE.lock().unwrap() = message.to_string();
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(status_hwnd as *mut _),
+                            WM_RECORDINGS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }),
-            ))
-        })
-        .join()
-        .ok()
-        .flatten();
-        if let Some(result) = result.as_ref() {
-            if result.listed {
+            ));
+            *REC_DONE.lock().unwrap() = Some(result);
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as *mut _), WM_RECORDINGS, WPARAM(1), LPARAM(0));
+            }
+        });
+        crate::win::ui::notify_recordings_changed();
+    }
+
+    fn recordings_finished(&mut self) {
+        let result = REC_DONE.lock().unwrap().take().flatten();
+        self.rec_busy = false;
+        let asked = REC_ASKED.swap(0, Ordering::SeqCst) as usize;
+        match result {
+            None => {
+                if self.rec_status.is_empty() || self.rec_status.starts_with("正在") {
+                    self.rec_status =
+                        "没有连上录音豆。请靠近电脑、断开手机上的连接后点「刷新」。".into();
+                }
+            }
+            Some(result) if !result.listed => {
+                self.rec_status = "录音豆没有回应，读不到录音列表。请点「刷新」再试一次。".into();
+                if !result.deleted.is_empty() {
+                    self.store.lock().unwrap().gone(&result.deleted);
+                }
+            }
+            Some(result) => {
                 let present: Vec<u32> = result
                     .recordings
                     .iter()
                     .map(|item| item.file_id)
                     .chain(std::iter::once(result.open_id))
                     .collect();
-                self.store.gone(&result.deleted);
-                self.store.forget_missing(&present);
-                if asked > 0 {
-                    let left = result
-                        .recordings
-                        .iter()
-                        .filter(|item| item.file_id != result.open_id)
-                        .count();
-                    self.rec_status = crate::tray_model::delete_outcome(asked, result.deleted.len(), left);
-                    self.rec_result = Some(result.clone());
-                    return;
+                {
+                    let store = self.store.lock().unwrap();
+                    store.gone(&result.deleted);
+                    store.forget_missing(&present);
                 }
+                let left = result
+                    .recordings
+                    .iter()
+                    .filter(|item| item.file_id != result.open_id)
+                    .count();
+                self.rec_status = if asked > 0 {
+                    crate::tray_model::delete_outcome(asked, result.deleted.len(), left)
+                } else {
+                    String::new()
+                };
+                self.rec_result = Some(result);
             }
         }
-        self.rec_result = result;
-        self.rec_status = runtime_status.lock().unwrap().clone();
+        crate::win::ui::notify_recordings_changed();
     }
 
     pub fn preview(&mut self, file_id: u32, duration_ms: u32) {
-        if !preview_allowed(self.state != "idle", false, self.previewing(), false) {
+        let open_row = self
+            .rec_result
+            .as_ref()
+            .map(|result| file_id == result.open_id)
+            .unwrap_or(false);
+        if !preview_allowed(self.state != "idle", self.rec_busy, self.previewing(), open_row) {
             return;
         }
         self.previewing.store(true, Ordering::SeqCst);
@@ -232,7 +344,7 @@ impl TrayHandle {
         *self.preview_ctrl.lock().unwrap() = Some(control.clone());
         let previewing = self.previewing.clone();
         let preview_ctrl = self.preview_ctrl.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -243,6 +355,8 @@ impl TrayHandle {
             previewing.store(false, Ordering::SeqCst);
             crate::win::ui::notify_preview_finished(outcome.reason, outcome.detail);
         });
+        *self.preview_worker.lock().unwrap() = Some(worker);
+        crate::win::ui::notify_recordings_changed();
     }
 
     pub fn preview_snapshot(&self) -> Option<crate::preview::PreviewSnapshot> {
@@ -265,6 +379,19 @@ impl TrayHandle {
     pub fn preview_cancel(&mut self) {
         if let Some(control) = self.preview_ctrl.lock().unwrap().as_ref() {
             control.cancel();
+        }
+    }
+
+    fn join_worker(slot: &Arc<Mutex<Option<JoinHandle<()>>>>, wait: Duration) {
+        let handle = slot.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let started = Instant::now();
+            while !handle.is_finished() && started.elapsed() < wait {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -298,7 +425,13 @@ fn post_status(hwnd: isize, message: &str) {
 
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static APP: Mutex<Option<Arc<Mutex<TrayHandle>>>> = Mutex::new(None);
-static STORE: Mutex<Option<Arc<Mutex<RecordingStore>>>> = Mutex::new(None);
+static REC_DONE: Mutex<Option<Option<RecordingsResult>>> = Mutex::new(None);
+static REC_LIVE: Mutex<String> = Mutex::new(String::new());
+static REC_ASKED: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+static PANEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static IGNORE_TRAY_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+static ICON_ADDED: AtomicBool = AtomicBool::new(false);
 
 pub fn run() -> i32 {
     unsafe {
@@ -308,21 +441,9 @@ pub fn run() -> i32 {
         let outcome = second_launch(
             !already,
             || FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None).is_ok(),
-            || {
-                if let Ok(hwnd) = FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None) {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        hwnd,
-                        crate::tray_instance::WM_SHOW,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                    true
-                } else {
-                    false
-                }
-            },
-            || {},
-            |seconds| thread::sleep(std::time::Duration::from_secs_f64(seconds)),
+            signal_show,
+            raise_peer_panel,
+            |seconds| thread::sleep(Duration::from_secs_f64(seconds)),
         );
         if outcome != START {
             log_line(&format!("second launch: {outcome}"));
@@ -364,8 +485,12 @@ pub fn run() -> i32 {
             None,
         )
         .unwrap_or_default();
-        let store = RecordingStore::new(root().join(FILE_NAME));
-        *STORE.lock().unwrap() = Some(Arc::new(Mutex::new(RecordingStore::new(root().join(FILE_NAME)))));
+        TASKBAR_MSG.store(
+            RegisterWindowMessageW(PCWSTR(wide(TASKBAR_MESSAGE).as_ptr())),
+            Ordering::SeqCst,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let store = Arc::new(Mutex::new(RecordingStore::new(root().join(FILE_NAME))));
         let handle = Arc::new(Mutex::new(TrayHandle {
             state: "idle".into(),
             notice: None,
@@ -374,13 +499,20 @@ pub fn run() -> i32 {
             store,
             rec_result: None,
             rec_status: String::new(),
+            rec_busy: false,
+            system_mic: String::new(),
+            run_started: None,
             stop: Arc::new(AtomicBool::new(false)),
             previewing: Arc::new(AtomicBool::new(false)),
             preview_ctrl: Arc::new(Mutex::new(None)),
+            worker: Arc::new(Mutex::new(None)),
+            preview_worker: Arc::new(Mutex::new(None)),
             hwnd: hwnd.0 as isize,
         }));
+        handle.lock().unwrap().read_mics();
         *APP.lock().unwrap() = Some(handle);
-        add_icon(hwnd, "idle");
+        add_icon(hwnd);
+        show_toast(&started());
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             TranslateMessage(&msg);
@@ -395,20 +527,138 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn add_icon(hwnd: HWND, state: &str) {
+fn signal_show() -> bool {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        signal_message(hwnd, WM_SHOW)
+    }
+}
+
+fn signal_message(hwnd: HWND, message: u32) -> bool {
+    unsafe {
+        let mut replied = 0usize;
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            message,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            SIGNAL_TIMEOUT_MS,
+            Some(&mut replied),
+        );
+        signal_answered(sent.0 != 0, replied as isize)
+    }
+}
+
+fn raise_peer_panel() {
+    let started = Instant::now();
+    let _ = await_panel(
+        || unsafe { FindWindowW(PCWSTR(wide(PANEL_CLASS).as_ptr()), None).is_ok() },
+        || {
+            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None) } {
+                let _ = signal_message(hwnd, WM_RAISE);
+            }
+        },
+        |seconds| thread::sleep(Duration::from_secs_f64(seconds)),
+        || started.elapsed().as_secs_f64(),
+        PANEL_WAIT_S,
+        FIND_PAUSE_S,
+    );
+}
+
+fn bind_icon(hwnd: HWND, data: &mut NOTIFYICONDATAW) {
+    let state = APP
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|app| app.lock().unwrap().state.clone())
+        .unwrap_or_else(|| "idle".into());
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    data.uCallbackMessage = WM_TRAY;
+    data.hIcon = load_icon(&state);
+    let tip = tooltip(&state);
+    data.szTip = [0; 128];
+    for (index, unit) in tip.encode_utf16().take(127).enumerate() {
+        data.szTip[index] = unit;
+    }
+}
+
+fn add_icon(hwnd: HWND) {
     unsafe {
         let mut data = NOTIFYICONDATAW::default();
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = hwnd;
-        data.uID = 1;
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.uCallbackMessage = WM_TRAY;
-        data.hIcon = load_icon(state);
-        let tip = tooltip(state);
-        for (index, unit) in tip.encode_utf16().take(127).enumerate() {
-            data.szTip[index] = unit;
+        bind_icon(hwnd, &mut data);
+        for attempt in 0..crate::tray_instance::ADD_ATTEMPTS {
+            if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+                ICON_ADDED.store(true, Ordering::SeqCst);
+                return;
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            if attempt + 1 < crate::tray_instance::ADD_ATTEMPTS {
+                thread::sleep(Duration::from_secs_f64(crate::tray_instance::ADD_PAUSE_S));
+            }
         }
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
+}
+
+fn ensure_icon(hwnd: HWND, force: bool) {
+    unsafe {
+        let mut data = NOTIFYICONDATAW::default();
+        bind_icon(hwnd, &mut data);
+        let modify_ok = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
+        let visible = if force && modify_ok {
+            Some(icon_rect(hwnd).is_some())
+        } else {
+            None
+        };
+        if crate::tray_instance::icon_action(modify_ok, visible) == crate::tray_instance::KEEP_ICON {
+            return;
+        }
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            ICON_ADDED.store(true, Ordering::SeqCst);
+            log_line("tray icon restored");
+            return;
+        }
+        if !force {
+            log_line("tray icon restore failed");
+            return;
+        }
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            log_line("tray icon restored");
+        } else {
+            log_line("tray icon restore failed");
+        }
+    }
+}
+
+pub fn icon_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let ident = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            guidItem: Default::default(),
+        };
+        match Shell_NotifyIconGetRect(&ident) {
+            Ok(rect) if rect.right > rect.left && rect.bottom > rect.top => Some(rect),
+            _ => None,
+        }
     }
 }
 
@@ -438,43 +688,194 @@ fn load_icon(state: &str) -> HICON {
     }
 }
 
+fn refresh_tray() {
+    let Some(app) = APP.lock().unwrap().clone() else {
+        return;
+    };
+    let hwnd = app.lock().unwrap().hwnd;
+    ensure_icon(HWND(hwnd as *mut _), false);
+    refresh_panel();
+}
+
+fn drain_status() {
+    let Some(app) = APP.lock().unwrap().clone() else {
+        return;
+    };
+    let mut app = app.lock().unwrap();
+    let items: Vec<String> = PENDING.lock().unwrap().drain(..).collect();
+    let mut last = None;
+    for message in items {
+        let notice = interpret(&message);
+        if app.state != "stopping" {
+            if notice.state.as_deref() == Some("running") {
+                if app.state != "running" {
+                    app.run_started = Some(Instant::now());
+                    app.switch_mic_inner("bean", false);
+                }
+                app.state = "running".into();
+            } else if notice.state.as_deref() == Some("waiting") {
+                app.state = "waiting".into();
+            } else if notice.state.as_deref() == Some("starting")
+                && app.state != "waiting"
+                && app.state != "running"
+            {
+                app.state = "starting".into();
+            }
+        }
+        if !notice.title.is_empty() {
+            last = Some(notice);
+        }
+    }
+    if let Some(notice) = last {
+        if notice.sticky {
+            app.notice = Some(notice.clone());
+        }
+        drop(app);
+        show_toast(&notice);
+    } else {
+        drop(app);
+    }
+    refresh_tray();
+}
+
+fn finish_bridge() {
+    let Some(app) = APP.lock().unwrap().clone() else {
+        return;
+    };
+    drain_status();
+    let mut app = app.lock().unwrap();
+    app.switch_mic_inner("system", false);
+    app.state = "idle".into();
+    app.run_started = None;
+    let _ = app.worker.lock().unwrap().take();
+    drop(app);
+    refresh_tray();
+}
+
+fn request_exit() {
+    let Some(app) = APP.lock().unwrap().clone() else {
+        return;
+    };
+    {
+        let bridging = app.lock().unwrap().state != "idle";
+        if bridging {
+            {
+                let mut guard = app.lock().unwrap();
+                guard.stop.store(true, Ordering::SeqCst);
+                guard.state = "stopping".into();
+            }
+            let worker = app.lock().unwrap().worker.clone();
+            TrayHandle::join_worker(&worker, Duration::from_secs(8));
+            app.lock().unwrap().switch_mic_inner("system", false);
+        }
+        app.lock().unwrap().preview_cancel();
+        let preview = app.lock().unwrap().preview_worker.clone();
+        TrayHandle::join_worker(&preview, Duration::from_secs(8));
+    }
+    close_recordings();
+    hide_toast();
+    let hwnd = app.lock().unwrap().hwnd;
+    unsafe {
+        let mut data = NOTIFYICONDATAW::default();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = HWND(hwnd as *mut _);
+        data.uID = 1;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        let _ = DestroyWindow(HWND(hwnd as *mut _));
+    }
+}
+
+fn open_sound_settings() {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:sound"),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn bring_to_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut attached = false;
+        let mut fg_tid = 0u32;
+        if fg.0 != std::ptr::null_mut() && fg != hwnd {
+            fg_tid = GetWindowThreadProcessId(fg, None);
+            let our_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != our_tid {
+                attached = windows::Win32::System::Threading::AttachThreadInput(our_tid, fg_tid, true)
+                    .as_bool();
+            }
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if attached && fg_tid != 0 {
+            let _ = windows::Win32::System::Threading::AttachThreadInput(
+                windows::Win32::System::Threading::GetCurrentThreadId(),
+                fg_tid,
+                false,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == crate::tray_instance::WM_SHOW {
-        popup();
+    if msg == WM_SHOW {
+        return LRESULT(on_show_request(hwnd));
+    }
+    if msg == WM_OPEN_PANEL {
+        PANEL_REQUESTED.store(false, Ordering::SeqCst);
+        if show_panel(panel_open()) == crate::tray_instance::RAISE_PANEL {
+            crate::win::ui::raise_panel();
+            if let Some(hwnd) = crate::win::ui::panel_hwnd() {
+                bring_to_foreground(hwnd);
+            }
+        } else {
+            *IGNORE_TRAY_UNTIL.lock().unwrap() = None;
+            popup(hwnd);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_RAISE {
+        crate::win::ui::raise_panel();
+        if let Some(panel) = crate::win::ui::panel_hwnd() {
+            bring_to_foreground(panel);
+        }
         return LRESULT(crate::tray_instance::SHOW_ACK);
+    }
+    let taskbar = TASKBAR_MSG.load(Ordering::SeqCst);
+    if taskbar != 0 && msg == taskbar {
+        ensure_icon(hwnd, true);
+        return LRESULT(0);
     }
     if msg == WM_TRAY {
         let event = (lparam.0 as u32) & 0xFFFF;
         if event == WM_LBUTTONUP || event == WM_RBUTTONUP {
-            popup();
+            popup(hwnd);
             return LRESULT(0);
         }
     } else if msg == WM_STATUS {
-        if let Some(app) = APP.lock().unwrap().clone() {
-            let mut app = app.lock().unwrap();
-            for message in PENDING.lock().unwrap().drain(..) {
-                let notice = interpret(&message);
-                if let Some(state) = notice.state.clone() {
-                    if app.state != "stopping" {
-                        if state == "running" && app.state != "running" {
-                            app.switch_mic("bean");
-                        }
-                        app.state = state;
-                    }
-                }
-                if notice.sticky {
-                    app.notice = Some(notice);
-                }
-            }
-        }
+        drain_status();
         return LRESULT(0);
     } else if msg == WM_DONE {
+        finish_bridge();
+        return LRESULT(0);
+    } else if msg == WM_RECORDINGS {
         if let Some(app) = APP.lock().unwrap().clone() {
             let mut app = app.lock().unwrap();
-            app.switch_mic("system");
-            app.state = "idle".into();
+            if wparam.0 == 1 {
+                app.recordings_finished();
+            } else {
+                let live = REC_LIVE.lock().unwrap().clone();
+                if !live.is_empty() {
+                    app.rec_status = live;
+                }
+                crate::win::ui::notify_recordings_changed();
+            }
         }
-        add_icon_refresh(hwnd);
         return LRESULT(0);
     } else if msg == WM_DESTROY {
         unsafe {
@@ -490,46 +891,65 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn add_icon_refresh(hwnd: HWND) {
-    let state = APP
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|app| app.lock().unwrap().state.clone())
-        .unwrap_or_else(|| "idle".into());
-    add_icon(hwnd, &state);
+fn on_show_request(hwnd: HWND) -> isize {
+    log_line("second launch");
+    let icon_ok = {
+        ensure_icon(hwnd, true);
+        true
+    };
+    if show_panel(panel_open()) == crate::tray_instance::RAISE_PANEL {
+        crate::win::ui::raise_panel();
+        if let Some(panel) = crate::win::ui::panel_hwnd() {
+            bring_to_foreground(panel);
+        }
+        return crate::tray_instance::SHOW_ACK;
+    }
+    if PANEL_REQUESTED.swap(true, Ordering::SeqCst) {
+        return crate::tray_instance::SHOW_ACK;
+    }
+    let posted = unsafe { PostMessageW(hwnd, WM_OPEN_PANEL, WPARAM(0), LPARAM(0)).is_ok() };
+    if posted || icon_ok {
+        crate::tray_instance::SHOW_ACK
+    } else {
+        PANEL_REQUESTED.store(false, Ordering::SeqCst);
+        0
+    }
 }
 
-fn popup() {
+fn popup(hwnd: HWND) {
+    if let Some(until) = *IGNORE_TRAY_UNTIL.lock().unwrap() {
+        if Instant::now() < until {
+            return;
+        }
+    }
+    if panel_open() {
+        if crate::win::ui::panel_can_dismiss() {
+            crate::win::ui::close_panel();
+            *IGNORE_TRAY_UNTIL.lock().unwrap() = Some(Instant::now() + TRAY_CLICK_GUARD);
+        }
+        return;
+    }
+    *IGNORE_TRAY_UNTIL.lock().unwrap() = Some(Instant::now() + TRAY_CLICK_GUARD);
+    hide_toast();
     let Some(app) = APP.lock().unwrap().clone() else {
         return;
     };
-    let cmd = PanelWindow::show(app.clone(), 1400, 700);
+    app.lock().unwrap().read_mics();
+    let cmd = crate::win::ui::PanelWindow::show(app.clone(), hwnd, icon_rect(hwnd));
     if cmd == "settings" {
-        unsafe {
-            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                None,
-                w!("open"),
-                w!("ms-settings:sound"),
-                None,
-                None,
-                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-            );
-        }
+        open_sound_settings();
     } else if cmd == "recordings" {
-        app.lock().unwrap().refresh_recordings();
-        show_recordings(app);
-    } else if cmd == "exit" {
-        if let Some(app) = APP.lock().unwrap().clone() {
-            let hwnd = app.lock().unwrap().hwnd;
-            unsafe {
-                let _ = DestroyWindow(HWND(hwnd as *mut _));
-            }
+        let listed = app.lock().unwrap().recordings_listed();
+        show_recordings(app.clone());
+        if !listed {
+            app.lock().unwrap().refresh_recordings();
         }
+    } else if cmd == "exit" {
+        request_exit();
     }
 }
 
 #[allow(dead_code)]
 fn _keep() {
-    let _ = (SHOWN, PANEL_CLASS, TITLE);
+    let _ = (SHOWN, TITLE);
 }

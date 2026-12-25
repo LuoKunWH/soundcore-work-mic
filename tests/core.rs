@@ -35,6 +35,9 @@ fn default_recording_name_is_display_only() {
     };
     assert_eq!(mics.default_name(), "麦克风阵列");
     assert_eq!(mics.current(), "system");
+    assert_eq!(mics.system("array").map(|item| item.id.as_str()), Some("array"));
+    assert!(soundcore_work_mic::tray_model::auto_clean_from_click(150, 200));
+    assert!(!soundcore_work_mic::tray_model::auto_clean_from_click(220, 200));
 }
 
 #[test]
@@ -152,4 +155,22 @@ fn layered_bitmap_is_premultiplied_and_list_can_scroll() {
     paused.paused = true;
     paused.phase = "paused".into();
     assert!(soundcore_work_mic::tray_model::preview_status(&paused).starts_with("已暂停"));
+    let rows = vec![soundcore_work_mic::tray_model::RecordingRow {
+        file_id: 3,
+        when: "今天 10:00".into(),
+        length: "0:12".into(),
+        duration_ms: 12_000,
+        mic: true,
+        open: false,
+    }];
+    assert_eq!(
+        soundcore_work_mic::tray_model::recordings_summary(false, false, true, "", &rows),
+        "1 条，共 不到 1 分钟"
+    );
+    assert_eq!(
+        soundcore_work_mic::tray_instance::show_panel(true),
+        soundcore_work_mic::tray_instance::RAISE_PANEL
+    );
+    assert!(soundcore_work_mic::tray_instance::signal_answered(true, 1));
+    assert!(!soundcore_work_mic::tray_instance::signal_answered(false, 1));
 }

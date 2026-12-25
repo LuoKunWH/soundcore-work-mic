@@ -388,6 +388,23 @@ pub fn recording_rows(
         .collect()
 }
 
+pub fn auto_clean_from_click(x: i32, split: i32) -> bool {
+    x < split
+}
+
+pub fn recordings_summary(bridging: bool, busy: bool, listed: bool, status: &str, rows: &[RecordingRow]) -> String {
+    if bridging {
+        return "正在桥接。先在面板里点「停止桥接」，再来整理或试听。".into();
+    }
+    if busy || !listed {
+        if status.is_empty() {
+            return "正在读取…".into();
+        }
+        return status.to_string();
+    }
+    total_label(rows)
+}
+
 pub fn total_label(rows: &[RecordingRow]) -> String {
     let rows: Vec<_> = rows.iter().filter(|row| !row.open).collect();
     if rows.is_empty() {

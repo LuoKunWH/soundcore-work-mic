@@ -10,8 +10,8 @@ use crate::recordings_select::{
 use crate::tray_instance::PANEL_CLASS;
 use crate::preview::PreviewSnapshot;
 use crate::tray_model::{
-    delete_prompt, preview_hint, preview_outcome_text, preview_pace, preview_status, state_view,
-    Notice, RecordingRow, STEPS, TITLE,
+    auto_clean_from_click, delete_prompt, preview_hint, preview_outcome_text, preview_pace,
+    preview_status, recordings_summary, state_view, Notice, RecordingRow, STEPS, TITLE,
 };
 use crate::version;
 use crate::win::glass::{apply_glass, Surface};
@@ -19,16 +19,20 @@ use crate::win::tray::TrayHandle;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    MessageBoxW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowPos,
-    ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, IDC_ARROW, IDYES,
-    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetTimer, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, HCURSOR, IDC_ARROW, IDYES, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WH_MOUSE_LL,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 const PANEL_W: i32 = 300;
@@ -51,14 +55,17 @@ pub struct PanelWindow {
 }
 
 impl PanelWindow {
-    pub fn show(owner: Arc<Mutex<TrayHandle>>, x: i32, y: i32) -> String {
+    pub fn show(owner: Arc<Mutex<TrayHandle>>, tray: HWND, icon: Option<RECT>) -> String {
         register(PANEL_CLASS, Some(panel_proc));
         let model = owner.lock().unwrap().panel_model();
         PANEL_STATE.lock().unwrap().replace(PanelState {
             owner: owner.clone(),
             model,
             cmd: String::new(),
+            can_dismiss: false,
+            anchor: icon,
         });
+        let (x, y) = panel_origin(icon);
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
@@ -69,12 +76,13 @@ impl PanelWindow {
                 y,
                 PANEL_W,
                 PANEL_H,
-                None,
+                tray,
                 None,
                 GetModuleHandleW(None).unwrap_or_default(),
                 None,
             )
             .unwrap_or_default();
+            *PANEL_HWND.lock().unwrap() = hwnd.0 as isize;
             let report = apply_glass(hwnd, PANEL_W, PANEL_H);
             crate::win::tray::log_line(&format!(
                 "panel glass backdrop={} frame={}",
@@ -82,11 +90,18 @@ impl PanelWindow {
             ));
             paint_panel(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            install_panel_hook();
+            let _ = SetTimer(hwnd, 1, 500, None);
+            let _ = PostMessageW(hwnd, WM_ENABLE_DISMISS, WPARAM(0), LPARAM(0));
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).into() {
+            while IsWindow(hwnd).as_bool() && GetMessageW(&mut msg, None, 0, 0).into() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            remove_panel_hook();
+            *PANEL_HWND.lock().unwrap() = 0;
             let cmd = PANEL_STATE
                 .lock()
                 .unwrap()
@@ -103,13 +118,22 @@ struct PanelState {
     owner: Arc<Mutex<TrayHandle>>,
     model: PanelModel,
     cmd: String,
+    can_dismiss: bool,
+    anchor: Option<RECT>,
 }
 
 static PANEL_STATE: Mutex<Option<PanelState>> = Mutex::new(None);
+static PANEL_HWND: Mutex<isize> = Mutex::new(0);
+static PANEL_HOOK: Mutex<isize> = Mutex::new(0);
+static TOAST_HWND: Mutex<isize> = Mutex::new(0);
 static REC_STATE: Mutex<Option<RecState>> = Mutex::new(None);
 static REC_HWND: Mutex<isize> = Mutex::new(0);
 const WM_PREVIEW_DONE: u32 = 0x8000 + 20;
 const WM_PREVIEW_PROGRESS: u32 = 0x8000 + 21;
+const WM_ENABLE_DISMISS: u32 = 0x8000 + 22;
+const WM_CLICKED_OUTSIDE: u32 = 0x8000 + 23;
+const WM_PANEL_REFRESH: u32 = 0x8000 + 24;
+const WM_RECORDINGS_CHANGED: u32 = 0x8000 + 25;
 static PREVIEW_RESULT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
 struct RecState {
@@ -118,6 +142,8 @@ struct RecState {
     status: String,
     checked: HashSet<u32>,
     bridging: bool,
+    busy: bool,
+    listed: bool,
     previewing: bool,
     preview: Option<PreviewSnapshot>,
     scroll: usize,
@@ -184,6 +210,9 @@ fn paint_panel(hwnd: HWND) {
     surface.text(TITLE, 54, 18, 13.0, [210, 214, 224, 255]);
     surface.text(&version::label(false), 168, 16, 11.0, [150, 156, 170, 255]);
     surface.text(headline, 54, 36, 16.0, [255, 255, 255, 255]);
+    if !model.elapsed.is_empty() {
+        surface.text(&model.elapsed, PANEL_W - 72, 36, 13.0, [210, 214, 224, 255]);
+    }
     for index in 0..3 {
         let color = if (index as i32) < view.step {
             tone_color
@@ -270,7 +299,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     panel.owner.lock().unwrap().switch_mic(target);
                     panel.model = panel.owner.lock().unwrap().panel_model();
                 } else if (262..290).contains(&y) && x >= 116 {
-                    let next = !panel.model.auto_clean;
+                    let next = auto_clean_from_click(x, 200);
                     panel.owner.lock().unwrap().set_auto_clean(next);
                     panel.model = panel.owner.lock().unwrap().panel_model();
                 } else if (304..336).contains(&y) {
@@ -287,7 +316,44 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             paint_panel(hwnd);
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == 0x1B {
+                close_panel();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            refresh_panel_model();
+            paint_panel(hwnd);
+            LRESULT(0)
+        }
+        WM_PANEL_REFRESH => {
+            refresh_panel_model();
+            paint_panel(hwnd);
+            LRESULT(0)
+        }
+        WM_ENABLE_DISMISS => {
+            if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                panel.can_dismiss = true;
+            }
+            LRESULT(0)
+        }
+        WM_CLICKED_OUTSIDE => {
+            if panel_can_dismiss() {
+                close_panel();
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 as u32 & 0xFFFF) == WA_INACTIVE && panel_can_dismiss() {
+                close_panel();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, 1);
+            remove_panel_hook();
+            *PANEL_HWND.lock().unwrap() = 0;
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -300,7 +366,9 @@ fn reload_recordings(state: &mut RecState) {
     state.rows = owner.recording_rows();
     state.status = owner.recording_status();
     state.bridging = owner.state != "idle";
-    state.previewing = owner.previewing();
+    state.busy = owner.rec_busy;
+    state.listed = owner.recordings_listed();
+    state.previewing = owner.preview_snapshot().is_some();
     state.preview = owner.preview_snapshot();
     drop(owner);
     retain_selectable(&state.rows, &mut state.checked);
@@ -323,6 +391,8 @@ fn paint_recordings(hwnd: HWND) {
             state.status.clone(),
             state.checked.clone(),
             state.bridging,
+            state.busy,
+            state.listed,
             state.previewing,
             state.preview.clone(),
             state.scroll,
@@ -333,9 +403,10 @@ fn paint_recordings(hwnd: HWND) {
     surface.text("豆里的录音", 16, 16, 16.0, [255, 255, 255, 255]);
     surface.fill_round(REC_W - 80, 14, 64, 28, 8, [56, 60, 74, 220]);
     surface.text("刷新", REC_W - 64, 20, 13.0, [255, 255, 255, 255]);
-    if let Some((rows, status, checked, bridging, previewing, preview, scroll)) = snapshot {
-        let idle = can_manage(bridging, false, previewing);
-        surface.text_wrapped(&status, 16, 50, 12.0, (REC_W - 32) as f32, 16, [198, 202, 214, 255]);
+    if let Some((rows, status, checked, bridging, busy, listed, _previewing, preview, scroll)) = snapshot {
+        let idle = can_manage(bridging, busy, preview.is_some());
+        let summary = recordings_summary(bridging, busy, listed, &status, &rows);
+        surface.text_wrapped(&summary, 16, 50, 12.0, (REC_W - 32) as f32, 16, [198, 202, 214, 255]);
         surface.fill_round(16, 78, REC_W - 32, 250, 10, [28, 32, 44, 140]);
         for (index, row) in rows.iter().skip(scroll).take(VISIBLE_ROWS).enumerate() {
             let y = ROW_TOP + index as i32 * ROW_HEIGHT;
@@ -401,8 +472,9 @@ fn paint_recordings(hwnd: HWND) {
             );
         }
         let tool = if idle { [56, 60, 74, 220] } else { [40, 44, 54, 180] };
-        let tools_y = if preview.is_some() { 420 } else { 400 };
-        let clean_y = if preview.is_some() { 460 } else { 440 };
+        let preview_open = preview.is_some();
+        let tools_y = if preview_open { 420 } else { 400 };
+        let clean_y = if preview_open { 460 } else { 440 };
         surface.fill_round(16, tools_y, 52, 28, 8, tool);
         surface.text("全选", 26, tools_y + 6, 12.0, [255, 255, 255, 255]);
         surface.fill_round(76, tools_y, 108, 28, 8, tool);
@@ -446,22 +518,47 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
         status: String::new(),
         checked: HashSet::new(),
         bridging: false,
+        busy: false,
+        listed: false,
         previewing: false,
         preview: None,
         scroll: 0,
     };
+    unsafe {
+        let existing = *REC_HWND.lock().unwrap();
+        if existing != 0 && IsWindow(HWND(existing as *mut _)).as_bool() {
+            let hwnd = HWND(existing as *mut _);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                reload_recordings(state);
+            }
+            paint_recordings(hwnd);
+            return;
+        }
+    }
     reload_recordings(&mut state);
     REC_STATE.lock().unwrap().replace(state);
     unsafe {
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: REC_W,
+            bottom: REC_H,
+        };
+        let _ = AdjustWindowRectEx(&mut frame, style, false, WS_EX_LAYERED);
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_LAYERED,
             PCWSTR(wide("KunSoundcoreWorkMicRecordings").as_ptr()),
-            w!("豆里的录音"),
-            WS_POPUP | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            REC_W,
-            REC_H,
+            w!("整理录音 · 录音豆麦克风"),
+            style | WS_VISIBLE,
+            240,
+            120,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
             None,
             None,
             GetModuleHandleW(None).unwrap_or_default(),
@@ -473,7 +570,6 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
             "recordings glass backdrop={} frame={}",
             report.system_backdrop, report.frame_extended
         ));
-        let _ = SetWindowPos(hwnd, None, 240, 120, REC_W, REC_H, SWP_NOZORDER);
         *REC_HWND.lock().unwrap() = hwnd.0 as isize;
         paint_recordings(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -539,7 +635,7 @@ unsafe extern "system" fn recordings_proc(
         WM_KEYDOWN => {
             let key = wparam.0 as u32;
             if key == 0x1B {
-                let _ = DestroyWindow(hwnd);
+                close_recordings_window(hwnd);
                 return LRESULT(0);
             }
             if let Some(rows) = key_scroll_rows(key, VISIBLE_ROWS) {
@@ -564,7 +660,7 @@ unsafe extern "system" fn recordings_proc(
             let mut guard = REC_STATE.lock().unwrap();
             if let Some(state) = guard.as_mut() {
                 reload_recordings(state);
-                if state.previewing && (386..412).contains(&y) {
+                if state.preview.is_some() && (386..412).contains(&y) {
                     if (16..80).contains(&x) {
                         state.owner.lock().unwrap().preview_toggle();
                         reload_recordings(state);
@@ -573,7 +669,7 @@ unsafe extern "system" fn recordings_proc(
                         reload_recordings(state);
                     }
                 }
-                let idle = can_manage(state.bridging, false, state.previewing);
+                let idle = can_manage(state.bridging, state.busy, state.preview.is_some());
                 if (14..42).contains(&y) && x >= REC_W - 80 && idle {
                     state.owner.lock().unwrap().refresh_recordings();
                     reload_recordings(state);
@@ -593,8 +689,9 @@ unsafe extern "system" fn recordings_proc(
                         }
                     }
                 }
-                let tools_y = if state.previewing { 420 } else { 400 };
-                let clean_y = if state.previewing { 460 } else { 440 };
+                let preview_open = state.preview.is_some();
+                let tools_y = if preview_open { 420 } else { 400 };
+                let clean_y = if preview_open { 460 } else { 440 };
                 if idle && (tools_y..tools_y + 28).contains(&y) {
                     if (16..68).contains(&x) {
                         state.checked = select_all(&state.rows, &state.checked);
@@ -627,8 +724,273 @@ unsafe extern "system" fn recordings_proc(
             paint_recordings(hwnd);
             LRESULT(0)
         }
+        WM_RECORDINGS_CHANGED => {
+            if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                reload_recordings(state);
+            }
+            paint_recordings(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            close_recordings_window(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             *REC_HWND.lock().unwrap() = 0;
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn work_area() -> RECT {
+    unsafe {
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        work
+    }
+}
+
+fn panel_origin(icon: Option<RECT>) -> (i32, i32) {
+    unsafe {
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        let (cx, cy) = if let Some(anchor) = icon {
+            ((anchor.left + anchor.right) / 2, (anchor.top + anchor.bottom) / 2)
+        } else {
+            (cursor.x, cursor.y)
+        };
+        let work = work_area();
+        let margin = 12;
+        let x = (cx - PANEL_W / 2).clamp(work.left + margin, work.right - PANEL_W - margin);
+        let y = if cy >= (work.top + work.bottom) / 2 {
+            let edge = icon.map(|rect| rect.top).unwrap_or(cy).min(work.bottom) - margin;
+            (edge - PANEL_H).max(work.top + margin)
+        } else {
+            icon.map(|rect| rect.bottom).unwrap_or(cy).max(work.top) + margin
+        };
+        (x, y)
+    }
+}
+
+fn refresh_panel_model() {
+    if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+        panel.model = panel.owner.lock().unwrap().panel_model();
+    }
+}
+
+pub fn panel_hwnd() -> Option<HWND> {
+    let hwnd = *PANEL_HWND.lock().unwrap();
+    if hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() } {
+        Some(HWND(hwnd as *mut _))
+    } else {
+        None
+    }
+}
+
+pub fn panel_open() -> bool {
+    panel_hwnd().is_some()
+}
+
+pub fn panel_can_dismiss() -> bool {
+    PANEL_STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|panel| panel.can_dismiss)
+        .unwrap_or(false)
+}
+
+pub fn close_panel() {
+    let hwnd = *PANEL_HWND.lock().unwrap();
+    if hwnd != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(hwnd as *mut _));
+        }
+    }
+}
+
+pub fn raise_panel() {
+    let hwnd = *PANEL_HWND.lock().unwrap();
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd as *mut _);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn refresh_panel() {
+    let hwnd = *PANEL_HWND.lock().unwrap();
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(HWND(hwnd as *mut _), WM_PANEL_REFRESH, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn install_panel_hook() {
+    unsafe {
+        if *PANEL_HOOK.lock().unwrap() != 0 {
+            return;
+        }
+        if let Ok(hook) = SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(panel_mouse_hook),
+            GetModuleHandleW(None).unwrap_or_default(),
+            0,
+        ) {
+            *PANEL_HOOK.lock().unwrap() = hook.0 as isize;
+        }
+    }
+}
+
+fn remove_panel_hook() {
+    let hook = *PANEL_HOOK.lock().unwrap();
+    if hook == 0 {
+        return;
+    }
+    unsafe {
+        let _ = UnhookWindowsHookEx(windows::Win32::UI::WindowsAndMessaging::HHOOK(hook as *mut _));
+    }
+    *PANEL_HOOK.lock().unwrap() = 0;
+}
+
+unsafe extern "system" fn panel_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        )
+        && panel_can_dismiss()
+    {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let hwnd_value = *PANEL_HWND.lock().unwrap();
+        if hwnd_value != 0 {
+            let hwnd = HWND(hwnd_value as *mut _);
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let anchor = PANEL_STATE.lock().unwrap().as_ref().and_then(|panel| panel.anchor);
+            let inside = |area: RECT| {
+                info.pt.x >= area.left && info.pt.x < area.right && info.pt.y >= area.top && info.pt.y < area.bottom
+            };
+            if !inside(rect) && !anchor.map(inside).unwrap_or(false) {
+                let _ = PostMessageW(hwnd, WM_CLICKED_OUTSIDE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn close_recordings_window(hwnd: HWND) {
+    if let Some(state) = REC_STATE.lock().unwrap().as_ref() {
+        state.owner.lock().unwrap().preview_cancel();
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+pub fn close_recordings() {
+    let hwnd = *REC_HWND.lock().unwrap();
+    if hwnd != 0 {
+        close_recordings_window(HWND(hwnd as *mut _));
+    }
+}
+
+pub fn notify_recordings_changed() {
+    post_recordings(WM_RECORDINGS_CHANGED);
+}
+
+pub fn hide_toast() {
+    let hwnd = *TOAST_HWND.lock().unwrap();
+    if hwnd != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(hwnd as *mut _));
+        }
+    }
+}
+
+pub fn show_toast(notice: &Notice) {
+    if !notice.toast || notice.title.is_empty() || panel_open() {
+        return;
+    }
+    hide_toast();
+    register("KunSoundcoreWorkMicTrayToast", Some(toast_proc));
+    *TOAST_NOTICE.lock().unwrap() = Some(notice.clone());
+    unsafe {
+        let work = work_area();
+        let width = 280;
+        let height = if notice.body.is_empty() { 56 } else { 78 };
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            PCWSTR(wide("KunSoundcoreWorkMicTrayToast").as_ptr()),
+            w!("录音豆麦克风"),
+            WS_POPUP,
+            work.right - width - 12,
+            work.bottom - height - 12,
+            width,
+            height,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .unwrap_or_default();
+        *TOAST_HWND.lock().unwrap() = hwnd.0 as isize;
+        let _ = apply_glass(hwnd, width, height);
+        paint_toast(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let life = if notice.tone == "error" {
+            9000
+        } else if notice.tone == "wait" {
+            8000
+        } else {
+            4500
+        };
+        let _ = SetTimer(hwnd, 2, life, None);
+    }
+}
+
+static TOAST_NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
+
+fn paint_toast(hwnd: HWND) {
+    let notice = TOAST_NOTICE.lock().unwrap().clone();
+    let Some(notice) = notice else {
+        return;
+    };
+    let width = 280;
+    let height = if notice.body.is_empty() { 56 } else { 78 };
+    let mut surface = Surface::new(width, height);
+    paint_glass_base(&mut surface);
+    surface.text(&notice.title, 16, 12, 13.0, [255, 255, 255, 255]);
+    if !notice.body.is_empty() {
+        surface.text_wrapped(&notice.body, 16, 34, 12.0, (width - 32) as f32, 16, [198, 202, 214, 255]);
+    }
+    surface.present(hwnd);
+}
+
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            validate_paint(hwnd, || paint_toast(hwnd));
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            hide_toast();
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, 2);
+            *TOAST_HWND.lock().unwrap() = 0;
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
