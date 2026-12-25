@@ -4,6 +4,7 @@
 pub mod cable;
 pub mod crypto;
 pub mod harness;
+pub mod layered;
 pub mod live;
 pub mod mic;
 pub mod opus;

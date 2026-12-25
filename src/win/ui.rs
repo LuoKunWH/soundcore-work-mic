@@ -3,8 +3,9 @@
 #![cfg(windows)]
 
 use crate::recordings_select::{
-    can_manage, delete_all_ids, delete_selected_ids, retain_selectable, select_all, select_mic,
-    selected_rows, toggle_checked,
+    can_manage, delete_all_ids, delete_selected_ids, retain_selectable, row_at, scroll_by,
+    select_all, select_mic, selected_rows, toggle_checked, wheel_rows, ROW_HEIGHT, ROW_TOP,
+    VISIBLE_ROWS,
 };
 use crate::tray_instance::PANEL_CLASS;
 use crate::tray_model::{
@@ -23,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostQuitMessage, RegisterClassExW, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, IDC_ARROW, IDYES,
     MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const PANEL_W: i32 = 300;
@@ -110,6 +111,8 @@ struct RecState {
     status: String,
     checked: HashSet<u32>,
     bridging: bool,
+    previewing: bool,
+    scroll: usize,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -239,7 +242,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            paint_panel(hwnd);
+            validate_paint(hwnd, || paint_panel(hwnd));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -289,8 +292,19 @@ fn reload_recordings(state: &mut RecState) {
     state.rows = owner.recording_rows();
     state.status = owner.recording_status();
     state.bridging = owner.state != "idle";
+    state.previewing = owner.previewing();
     drop(owner);
     retain_selectable(&state.rows, &mut state.checked);
+    state.scroll = crate::recordings_select::clamp_scroll(state.rows.len(), VISIBLE_ROWS, state.scroll as i32);
+}
+
+fn validate_paint(hwnd: HWND, draw: impl FnOnce()) {
+    unsafe {
+        let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+        let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+        draw();
+        let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+    }
 }
 
 fn paint_recordings(hwnd: HWND) {
@@ -300,6 +314,8 @@ fn paint_recordings(hwnd: HWND) {
             state.status.clone(),
             state.checked.clone(),
             state.bridging,
+            state.previewing,
+            state.scroll,
         )
     });
     let mut surface = Surface::new(REC_W, REC_H);
@@ -307,12 +323,12 @@ fn paint_recordings(hwnd: HWND) {
     surface.text("豆里的录音", 16, 16, 16.0, [255, 255, 255, 255]);
     surface.fill_round(REC_W - 80, 14, 64, 28, 8, [56, 60, 74, 220]);
     surface.text("刷新", REC_W - 64, 20, 13.0, [255, 255, 255, 255]);
-    if let Some((rows, status, checked, bridging)) = snapshot {
-        let idle = can_manage(bridging, false, false);
+    if let Some((rows, status, checked, bridging, previewing, scroll)) = snapshot {
+        let idle = can_manage(bridging, false, previewing);
         surface.text_wrapped(&status, 16, 50, 12.0, (REC_W - 32) as f32, 16, [198, 202, 214, 255]);
         surface.fill_round(16, 78, REC_W - 32, 250, 10, [28, 32, 44, 140]);
-        for (index, row) in rows.iter().take(7).enumerate() {
-            let y = 88 + index as i32 * 34;
+        for (index, row) in rows.iter().skip(scroll).take(VISIBLE_ROWS).enumerate() {
+            let y = ROW_TOP + index as i32 * ROW_HEIGHT;
             if row.open {
                 surface.fill_round(28, y + 8, 16, 16, 3, [70, 74, 86, 220]);
             } else if checked.contains(&row.file_id) {
@@ -322,7 +338,7 @@ fn paint_recordings(hwnd: HWND) {
             }
             surface.text(&row.when, 54, y + 8, 13.0, [255, 255, 255, 255]);
             surface.text(&row.length, 170, y + 8, 12.0, [198, 202, 214, 255]);
-            if !row.open {
+            if !row.open && idle {
                 surface.fill_round(250, y + 6, 40, 22, 6, [56, 60, 74, 220]);
                 surface.text("播放", 256, y + 10, 12.0, [255, 255, 255, 255]);
             }
@@ -357,6 +373,13 @@ fn paint_recordings(hwnd: HWND) {
         surface.text(&delete_label, REC_W - 112, 406, 12.0, [255, 255, 255, 255]);
         surface.fill_round(16, 440, REC_W - 32, 32, 8, [229, 72, 77, 230]);
         surface.text("一键清理全部录音", 110, 448, 13.0, [255, 255, 255, 255]);
+        if rows.len() > VISIBLE_ROWS {
+            let track_h = 250 - 8;
+            let thumb_h = (track_h * VISIBLE_ROWS as i32 / rows.len() as i32).max(20);
+            let span = (rows.len() - VISIBLE_ROWS).max(1) as i32;
+            let thumb_y = 82 + (track_h - thumb_h) * scroll as i32 / span;
+            surface.fill_round(REC_W - 22, thumb_y, 3, thumb_h, 1, [180, 186, 198, 255]);
+        }
     }
     surface.present(hwnd);
 }
@@ -380,6 +403,8 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
         status: String::new(),
         checked: HashSet::new(),
         bridging: false,
+        previewing: false,
+        scroll: 0,
     };
     reload_recordings(&mut state);
     REC_STATE.lock().unwrap().replace(state);
@@ -419,6 +444,14 @@ unsafe extern "system" fn recordings_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
+            validate_paint(hwnd, || paint_recordings(hwnd));
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                state.scroll = scroll_by(state.rows.len(), VISIBLE_ROWS, state.scroll, wheel_rows(delta));
+            }
             paint_recordings(hwnd);
             LRESULT(0)
         }
@@ -427,21 +460,24 @@ unsafe extern "system" fn recordings_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
             let mut guard = REC_STATE.lock().unwrap();
             if let Some(state) = guard.as_mut() {
-                let idle = can_manage(state.bridging, false, false);
-                if (14..42).contains(&y) && x >= REC_W - 80 {
+                reload_recordings(state);
+                let idle = can_manage(state.bridging, false, state.previewing);
+                if (14..42).contains(&y) && x >= REC_W - 80 && idle {
                     state.owner.lock().unwrap().refresh_recordings();
                     reload_recordings(state);
-                } else if idle && (88..326).contains(&y) {
-                    let index = ((y - 88) / 34) as usize;
-                    if let Some(row) = state.rows.get(index).cloned() {
-                        if (28..48).contains(&x) {
-                            toggle_checked(&mut state.checked, &row);
-                        } else if !row.open {
-                            state
-                                .owner
-                                .lock()
-                                .unwrap()
-                                .preview(row.file_id, row.duration_ms);
+                } else if idle && (ROW_TOP..ROW_TOP + VISIBLE_ROWS as i32 * ROW_HEIGHT).contains(&y) {
+                    if let Some(index) = row_at(y, state.scroll) {
+                        if let Some(row) = state.rows.get(index).cloned() {
+                            if (28..48).contains(&x) {
+                                toggle_checked(&mut state.checked, &row);
+                            } else if !row.open {
+                                state
+                                    .owner
+                                    .lock()
+                                    .unwrap()
+                                    .preview(row.file_id, row.duration_ms);
+                                reload_recordings(state);
+                            }
                         }
                     }
                 } else if idle && (400..428).contains(&y) {

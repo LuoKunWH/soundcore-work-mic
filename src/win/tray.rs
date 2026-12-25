@@ -45,6 +45,7 @@ pub struct TrayHandle {
     pub rec_result: Option<RecordingsResult>,
     pub rec_status: String,
     stop: Arc<AtomicBool>,
+    previewing: Arc<AtomicBool>,
     hwnd: isize,
 }
 
@@ -146,19 +147,26 @@ impl TrayHandle {
         }
     }
 
+    pub fn previewing(&self) -> bool {
+        self.previewing.load(Ordering::SeqCst)
+    }
+
     pub fn refresh_recordings(&mut self) {
+        if self.previewing() {
+            return;
+        }
         self.run_recordings_job(Vec::new());
     }
 
     pub fn delete_recordings(&mut self, file_ids: Vec<u32>) {
-        if self.state != "idle" || file_ids.is_empty() {
+        if self.state != "idle" || self.previewing() || file_ids.is_empty() {
             return;
         }
         self.run_recordings_job(file_ids);
     }
 
     fn run_recordings_job(&mut self, file_ids: Vec<u32>) {
-        if self.state != "idle" {
+        if self.state != "idle" || self.previewing() {
             return;
         }
         self.rec_status = if file_ids.is_empty() {
@@ -212,16 +220,19 @@ impl TrayHandle {
     }
 
     pub fn preview(&mut self, file_id: u32, duration_ms: u32) {
-        if !preview_allowed(self.state != "idle", false, false, false) {
+        if !preview_allowed(self.state != "idle", false, self.previewing(), false) {
             return;
         }
+        self.previewing.store(true, Ordering::SeqCst);
         let control = Arc::new(PreviewControl::new(file_id, duration_ms));
+        let previewing = self.previewing.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             let _ = runtime.block_on(run_preview(file_id, control, Arc::new(|line| log_line(line))));
+            previewing.store(false, Ordering::SeqCst);
         });
     }
 }
@@ -332,6 +343,7 @@ pub fn run() -> i32 {
             rec_result: None,
             rec_status: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            previewing: Arc::new(AtomicBool::new(false)),
             hwnd: hwnd.0 as isize,
         }));
         *APP.lock().unwrap() = Some(handle);

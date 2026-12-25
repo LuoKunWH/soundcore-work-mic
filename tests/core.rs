@@ -100,6 +100,7 @@ fn cleanup_selection_and_delete_follow_v034() {
     ];
     assert!(can_manage(false, false, false));
     assert!(!can_manage(true, false, false));
+    assert!(!can_manage(false, false, true));
     let mut checked = std::collections::HashSet::new();
     toggle_checked(&mut checked, &rows[2]);
     assert!(checked.is_empty());
@@ -114,4 +115,17 @@ fn cleanup_selection_and_delete_follow_v034() {
     assert_eq!(delete_all_ids(&rows), vec![3, 2]);
     let prompt = soundcore_work_mic::tray_model::delete_prompt(&rows[..2], false);
     assert!(prompt.contains("确定删除吗？"));
+}
+
+#[test]
+fn layered_bitmap_is_premultiplied_and_list_can_scroll() {
+    let mut pixels = vec![200, 100, 50, 128];
+    soundcore_work_mic::layered::premultiply_bgra(&mut pixels);
+    assert_eq!(pixels, vec![100, 50, 25, 128]);
+    use soundcore_work_mic::recordings_select::{row_at, scroll_by, wheel_rows, VISIBLE_ROWS};
+    assert_eq!(scroll_by(12, VISIBLE_ROWS, 0, wheel_rows(-120)), 3);
+    assert_eq!(scroll_by(12, VISIBLE_ROWS, 3, wheel_rows(120)), 0);
+    assert_eq!(scroll_by(12, VISIBLE_ROWS, 4, 9), 5);
+    assert_eq!(row_at(88, 3), Some(3));
+    assert_eq!(row_at(122, 3), Some(4));
 }

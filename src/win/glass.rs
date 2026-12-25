@@ -271,7 +271,9 @@ impl Surface {
             let bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, None, 0)
                 .unwrap_or(HBITMAP::default());
             if !bits.is_null() {
-                std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), bits as *mut u8, self.pixels.len());
+                let mut premul = self.pixels.clone();
+                crate::layered::premultiply_bgra(&mut premul);
+                std::ptr::copy_nonoverlapping(premul.as_ptr(), bits as *mut u8, premul.len());
             }
             let old = SelectObject(mem, bitmap);
             let size = SIZE {
