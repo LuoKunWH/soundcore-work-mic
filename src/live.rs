@@ -115,7 +115,7 @@ pub fn bridge_status_for(result_reason: &str, pcm_frames: u32) -> (String, i32) 
 pub async fn run_cable_session(
     stop: Arc<AtomicBool>,
     on_status: Arc<dyn Fn(&str) + Send + Sync>,
-    cleanup: Option<Arc<std::sync::Mutex<crate::recording_store::RecordingStore>>>,
+    cleanup: Option<Arc<crate::recording_store::RecordingStore>>,
     on_log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> i32 {
     crate::win::live::run_cable_session(stop, on_status, cleanup, on_log).await
@@ -125,7 +125,7 @@ pub async fn run_cable_session(
 pub async fn run_cable_session(
     _stop: Arc<AtomicBool>,
     on_status: Arc<dyn Fn(&str) + Send + Sync>,
-    _cleanup: Option<Arc<std::sync::Mutex<crate::recording_store::RecordingStore>>>,
+    _cleanup: Option<Arc<crate::recording_store::RecordingStore>>,
     _on_log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> i32 {
     on_status("这个托盘程序只能在 Windows 上运行。");

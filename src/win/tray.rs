@@ -35,12 +35,12 @@ use windows::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, LoadIconW, LoadImageW,
-    MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_LOADFROMFILE, MB_ICONINFORMATION, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, WM_APP,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, TranslateMessage, HICON, IDI_APPLICATION,
+    IMAGE_ICON, LR_LOADFROMFILE, MB_ICONINFORMATION, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
+    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -57,7 +57,8 @@ pub struct TrayHandle {
     pub notice: Option<Notice>,
     pub default_mic: String,
     pub mic: String,
-    pub store: Arc<Mutex<RecordingStore>>,
+    pub mic_options: Option<(bool, bool)>,
+    pub store: Arc<RecordingStore>,
     pub rec_result: Option<RecordingsResult>,
     pub rec_status: String,
     pub rec_busy: bool,
@@ -74,6 +75,10 @@ pub struct TrayHandle {
 impl TrayHandle {
     pub fn panel_model(&mut self) -> PanelModel {
         self.read_mics();
+        self.panel_model_cached()
+    }
+
+    pub fn panel_model_cached(&self) -> PanelModel {
         let elapsed = if self.state == "running" {
             self.run_started
                 .map(|started| format_elapsed(started.elapsed().as_secs_f64()))
@@ -86,8 +91,9 @@ impl TrayHandle {
             notice: self.notice.clone(),
             elapsed,
             mic: self.mic.clone(),
+            mic_options: self.mic_options,
             default_mic: self.default_mic.clone(),
-            auto_clean: self.store.lock().unwrap().enabled(),
+            auto_clean: self.store.enabled(),
         }
     }
 
@@ -95,11 +101,15 @@ impl TrayHandle {
         if let Some(mics) = mic::read() {
             self.default_mic = mics.default_name();
             self.mic = mics.current().to_string();
+            let bean_ok = mics.bean().is_some();
+            let sys_ok = mics.system(&self.system_mic).is_some();
+            self.mic_options = Some((bean_ok, sys_ok));
             if self.mic == "system" {
                 self.system_mic = mics.default_id.clone();
             }
         } else {
             self.default_mic = mic::default_recording_name();
+            self.mic_options = None;
         }
     }
 
@@ -209,7 +219,7 @@ impl TrayHandle {
     }
 
     pub fn set_auto_clean(&mut self, value: bool) {
-        self.store.lock().unwrap().set_enabled(value);
+        self.store.set_enabled(value);
         log_line(&format!("auto clean={}", if value { "on" } else { "off" }));
     }
 
@@ -218,7 +228,7 @@ impl TrayHandle {
             Some(result) if result.listed => recording_rows(
                 &result.recordings,
                 result.open_id,
-                &self.store.lock().unwrap().pending(),
+                &self.store.pending(),
                 None,
             ),
             _ => Vec::new(),
@@ -308,7 +318,7 @@ impl TrayHandle {
             Some(result) if !result.listed => {
                 self.rec_status = "录音豆没有回应，读不到录音列表。请点「刷新」再试一次。".into();
                 if !result.deleted.is_empty() {
-                    self.store.lock().unwrap().gone(&result.deleted);
+                    self.store.gone(&result.deleted);
                 }
             }
             Some(result) => {
@@ -318,11 +328,8 @@ impl TrayHandle {
                     .map(|item| item.file_id)
                     .chain(std::iter::once(result.open_id))
                     .collect();
-                {
-                    let store = self.store.lock().unwrap();
-                    store.gone(&result.deleted);
-                    store.forget_missing(&present);
-                }
+                self.store.gone(&result.deleted);
+                self.store.forget_missing(&present);
                 let left = result
                     .recordings
                     .iter()
@@ -444,15 +451,21 @@ static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 static PANEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static IGNORE_TRAY_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static ICON_ADDED: AtomicBool = AtomicBool::new(false);
+static ICON_CACHE: Mutex<[isize; 4]> = Mutex::new([0; 4]);
 
 pub fn run() -> i32 {
+    crate::win::glass::enable_dpi_awareness();
     unsafe {
-        let mutex = CreateMutexW(None, true, PCWSTR(wide(MUTEX_NAME).as_ptr())).ok();
+        let mutex_name = wide(MUTEX_NAME);
+        let mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())).ok();
         let already = windows::Win32::Foundation::GetLastError()
             == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
         let outcome = second_launch(
             !already,
-            || FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None).is_ok(),
+            || {
+                let wcls = wide(WINDOW_CLASS);
+                FindWindowW(PCWSTR(wcls.as_ptr()), None).is_ok()
+            },
             signal_show,
             raise_peer_panel,
             |seconds| thread::sleep(Duration::from_secs_f64(seconds)),
@@ -460,9 +473,10 @@ pub fn run() -> i32 {
         if outcome != START {
             log_line(&format!("second launch: {outcome}"));
             if outcome == UNREACHABLE {
+                let msg_w = wide(UNREACHABLE_MESSAGE);
                 let _ = MessageBoxW(
                     None,
-                    PCWSTR(wide(UNREACHABLE_MESSAGE).as_ptr()),
+                    PCWSTR(msg_w.as_ptr()),
                     w!("录音豆麦克风"),
                     MB_ICONINFORMATION,
                 );
@@ -497,17 +511,19 @@ pub fn run() -> i32 {
             None,
         )
         .unwrap_or_default();
+        let tb_msg = wide(TASKBAR_MESSAGE);
         TASKBAR_MSG.store(
-            RegisterWindowMessageW(PCWSTR(wide(TASKBAR_MESSAGE).as_ptr())),
+            RegisterWindowMessageW(PCWSTR(tb_msg.as_ptr())),
             Ordering::SeqCst,
         );
         let _ = ShowWindow(hwnd, SW_HIDE);
-        let store = Arc::new(Mutex::new(RecordingStore::new(root().join(FILE_NAME))));
+        let store = Arc::new(RecordingStore::new(root().join(FILE_NAME)));
         let handle = Arc::new(Mutex::new(TrayHandle {
             state: "idle".into(),
             notice: None,
             default_mic: mic::default_recording_name(),
             mic: String::new(),
+            mic_options: None,
             store,
             rec_result: None,
             rec_status: String::new(),
@@ -527,9 +543,10 @@ pub fn run() -> i32 {
         show_toast(&started(), icon_rect(hwnd));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        clear_icon_cache();
         let _ = mutex;
         0
     }
@@ -540,8 +557,9 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn signal_show() -> bool {
+    let wcls = wide(WINDOW_CLASS);
     unsafe {
-        let Ok(hwnd) = FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None) else {
+        let Ok(hwnd) = FindWindowW(PCWSTR(wcls.as_ptr()), None) else {
             return false;
         };
         let mut pid = 0u32;
@@ -572,9 +590,13 @@ fn signal_message(hwnd: HWND, message: u32) -> bool {
 fn raise_peer_panel() {
     let started = Instant::now();
     let _ = await_panel(
-        || unsafe { FindWindowW(PCWSTR(wide(PANEL_CLASS).as_ptr()), None).is_ok() },
         || {
-            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(wide(WINDOW_CLASS).as_ptr()), None) } {
+            let pcls = wide(PANEL_CLASS);
+            unsafe { FindWindowW(PCWSTR(pcls.as_ptr()), None).is_ok() }
+        },
+        || {
+            let wcls = wide(WINDOW_CLASS);
+            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(wcls.as_ptr()), None) } {
                 let _ = signal_message(hwnd, WM_RAISE);
             }
         },
@@ -675,12 +697,16 @@ pub fn icon_rect(hwnd: HWND) -> Option<RECT> {
 }
 
 fn load_icon(state: &str) -> HICON {
-    let name = match crate::tray_model::state_view(state).tone {
-        "connect" => "tray-connect.ico",
-        "wait" => "tray-wait.ico",
-        "run" => "tray-run.ico",
-        _ => "tray-idle.ico",
+    let (slot, name) = match crate::tray_model::state_view(state).tone {
+        "connect" => (1usize, "tray-connect.ico"),
+        "wait" => (2usize, "tray-wait.ico"),
+        "run" => (3usize, "tray-run.ico"),
+        _ => (0usize, "tray-idle.ico"),
     };
+    let mut cache = ICON_CACHE.lock().unwrap();
+    if cache[slot] != 0 {
+        return HICON(cache[slot] as *mut _);
+    }
     let path = root().join("tray_icons").join(name);
     unsafe {
         if path.is_file() {
@@ -693,10 +719,23 @@ fn load_icon(state: &str) -> HICON {
                 16,
                 LR_LOADFROMFILE,
             ) {
+                cache[slot] = handle.0 as isize;
                 return HICON(handle.0);
             }
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
+fn clear_icon_cache() {
+    let mut cache = ICON_CACHE.lock().unwrap();
+    for slot in cache.iter_mut() {
+        if *slot != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(*slot as *mut _));
+            }
+            *slot = 0;
+        }
     }
 }
 

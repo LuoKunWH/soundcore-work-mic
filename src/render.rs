@@ -113,22 +113,7 @@ impl Canvas {
     }
 
     fn wrap_lines(&self, text: &str, size: f32, max_width: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut current = String::new();
-        for ch in text.chars() {
-            let mut next = current.clone();
-            next.push(ch);
-            if !current.is_empty() && self.text_width(&next, size) > max_width {
-                lines.push(current);
-                current = ch.to_string();
-            } else {
-                current = next;
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
-        }
-        lines
+        crate::text_wrap::wrap_text(text, max_width, |s| self.text_width(s, size))
     }
 
     fn text_wrapped(

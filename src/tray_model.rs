@@ -95,7 +95,7 @@ pub fn format_elapsed(seconds: f64) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub tone: String,
     pub title: String,

@@ -15,6 +15,7 @@ pub mod recordings_select;
 pub mod render;
 pub mod selftest;
 pub mod session;
+pub mod text_wrap;
 pub mod tray_instance;
 pub mod tray_model;
 pub mod version;

@@ -19,6 +19,22 @@ fn main() {
         println!("{}", version::label(true));
         return;
     }
+    if args.first().map(String::as_str) == Some("--preview-ui") {
+        #[cfg(windows)]
+        {
+            let mode = args.get(1).map(String::as_str).unwrap_or("both");
+            let ms = args
+                .get(2)
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            std::process::exit(soundcore_work_mic::win::ui::run_preview_ui(mode, ms));
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("真机玻璃窗口预览只能在 Windows 上运行。");
+            std::process::exit(2);
+        }
+    }
     if args.first().map(String::as_str) == Some("--render-ui") {
         let dir = args
             .get(1)

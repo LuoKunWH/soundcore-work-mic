@@ -22,7 +22,7 @@ impl PcmSink for SinkHandle {
 pub async fn run_cable_session(
     stop: Arc<AtomicBool>,
     on_status: Arc<dyn Fn(&str) + Send + Sync>,
-    cleanup: Option<Arc<Mutex<RecordingStore>>>,
+    cleanup: Option<Arc<RecordingStore>>,
     on_log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> i32 {
     let mut decoder = match decoder_or_status(&*on_status) {
@@ -73,15 +73,14 @@ pub async fn run_cable_session(
         sink_rearm.lock().unwrap().rearm();
         status_rearm("录音已暂停，连接还在。再按一下录音豆上的录音键，就会接着传声。");
     };
-    let result = if let Some(store) = cleanup {
-        let mut guard = store.lock().unwrap();
+    let result = if let Some(mut store) = cleanup {
         crate::live::run_session_on_link(
             &mut link,
             &mut decoder,
             Some(&mut sink_write),
             Some(&stop_fn),
             Some(&mut on_rearm),
-            Some(&mut *guard),
+            Some(&mut store),
         )
         .await
     } else {

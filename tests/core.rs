@@ -174,3 +174,41 @@ fn layered_bitmap_is_premultiplied_and_list_can_scroll() {
     assert!(soundcore_work_mic::tray_instance::signal_answered(true, 1));
     assert!(!soundcore_work_mic::tray_instance::signal_answered(false, 1));
 }
+
+#[test]
+fn device_name_wraps_at_readable_boundaries() {
+    use soundcore_work_mic::text_wrap::wrap_text;
+    let measure = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { 7.0 } else { 13.0 })
+            .sum()
+    };
+
+    // Exact reported Windows Intel Smart Sound device name: must not split "智音技术)" awkwardly.
+    let intel = "麦克风阵列 (3- 适用于数字麦克风的英特尔® 智音技术)";
+    let lines = wrap_text(intel, 268.0, measure);
+    assert_eq!(
+        lines,
+        vec![
+            "麦克风阵列",
+            "(3- 适用于数字麦克风的英特尔® 智音技术)"
+        ]
+    );
+
+    // Even at narrower widths, never break inside ASCII tokens or leave closing paren alone.
+    let narrow = wrap_text(intel, 170.0, measure);
+    assert_eq!(narrow[0], "麦克风阵列");
+    assert!(narrow.iter().all(|l| !l.starts_with(')') && !l.starts_with('）')));
+    assert!(narrow.iter().all(|l| !l.ends_with('(') && !l.ends_with('（')));
+    let joined: String = narrow.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("英特尔®"));
+    assert!(joined.contains("智音技术)"));
+
+    // Standard VB-CABLE name wraps cleanly before parenthesis when constrained.
+    let cable = "CABLE Output (VB-Audio Virtual Cable)";
+    let cable_lines = wrap_text(cable, 200.0, measure);
+    assert_eq!(cable_lines, vec!["CABLE Output", "(VB-Audio Virtual Cable)"]);
+
+    // Fits on one line when width is generous.
+    assert_eq!(wrap_text(cable, 400.0, measure), vec![cable]);
+}

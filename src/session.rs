@@ -62,6 +62,21 @@ impl CleanupHooks for crate::recording_store::RecordingStore {
     }
 }
 
+impl CleanupHooks for std::sync::Arc<crate::recording_store::RecordingStore> {
+    fn enabled(&self) -> bool {
+        RecordingStore::enabled(self)
+    }
+    fn pending(&self) -> Vec<u32> {
+        RecordingStore::pending(self)
+    }
+    fn streamed(&mut self, file_id: u32) {
+        RecordingStore::streamed(self, file_id)
+    }
+    fn gone(&mut self, file_ids: &[u32]) {
+        RecordingStore::gone(self, file_ids)
+    }
+}
+
 use crate::recording_store::RecordingStore;
 
 #[derive(Debug, Clone)]
