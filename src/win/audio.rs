@@ -107,6 +107,7 @@ struct WasapiPlayer {
     stop: Arc<AtomicBool>,
     pulls: Arc<AtomicU32>,
     dead: Arc<AtomicBool>,
+    played: Arc<AtomicU32>,
     handle: Option<thread::JoinHandle<()>>,
     channels: i32,
     rate: i32,
@@ -114,14 +115,25 @@ struct WasapiPlayer {
 
 impl WasapiPlayer {
     fn start(index: i32, channels: i32, rate: i32) -> Result<Self, String> {
+        Self::start_with_pause(index, channels, rate, None)
+    }
+
+    fn start_with_pause(
+        index: i32,
+        channels: i32,
+        rate: i32,
+        paused: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Self, String> {
         let queue = Arc::new(PcmByteQueue::new((rate * channels * 2) as usize));
         let stop = Arc::new(AtomicBool::new(false));
         let pulls = Arc::new(AtomicU32::new(0));
         let dead = Arc::new(AtomicBool::new(false));
+        let played = Arc::new(AtomicU32::new(0));
         let queue_t = queue.clone();
         let stop_t = stop.clone();
         let pulls_t = pulls.clone();
         let dead_t = dead.clone();
+        let played_t = played.clone();
         let handle = thread::spawn(move || {
             ensure_mta();
             let device = match open_device_by_index(index) {
@@ -131,7 +143,7 @@ impl WasapiPlayer {
                     return;
                 }
             };
-            if play_loop(device, channels, rate, queue_t, stop_t, pulls_t).is_err() {
+            if play_loop(device, channels, rate, queue_t, stop_t, pulls_t, played_t, paused).is_err() {
                 dead_t.store(true, Ordering::SeqCst);
             }
         });
@@ -155,6 +167,7 @@ impl WasapiPlayer {
             stop,
             pulls,
             dead,
+            played,
             handle: Some(handle),
             channels,
             rate,
@@ -180,6 +193,8 @@ fn play_loop(
     queue: Arc<PcmByteQueue>,
     stop: Arc<AtomicBool>,
     pulls: Arc<AtomicU32>,
+    played: Arc<AtomicU32>,
+    paused: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> Result<(), String> {
     unsafe {
         let client: IAudioClient = device
@@ -215,7 +230,15 @@ fn play_loop(
                 continue;
             }
             let bytes = available as usize * format.nBlockAlign as usize;
-            let payload = queue.pull(bytes);
+            let payload = if paused.as_ref().map(|check| check()).unwrap_or(false) {
+                vec![0u8; bytes]
+            } else {
+                let before = queue.snapshot().2;
+                let chunk = queue.pull(bytes);
+                let taken = before.min(bytes) as u32;
+                played.fetch_add(taken, Ordering::SeqCst);
+                chunk
+            };
             let ptr = render
                 .GetBuffer(available)
                 .map_err(|err| err.to_string())?;
@@ -326,7 +349,13 @@ impl SpeakerSink {
         let channels = 2;
         let mut last = OPEN_FAILED.to_string();
         for rate in playback_rates(chosen.default_samplerate) {
-            match WasapiPlayer::start(chosen.index, channels, rate) {
+            let pause_control = control.clone();
+            match WasapiPlayer::start_with_pause(
+                chosen.index,
+                channels,
+                rate,
+                Some(Arc::new(move || pause_control.paused() || pause_control.cancelled())),
+            ) {
                 Ok(player) => {
                     log(&format!(
                         "preview open hostapi={} channels={} rate={}",
@@ -355,7 +384,7 @@ impl SpeakerSink {
     }
 
     pub fn drained(&self) -> bool {
-        self.complete && self.hold.pending() == 0
+        self.complete && self.hold.pending() == 0 && self.player.queue.snapshot().2 == 0
     }
 
     pub fn stuck(&self) -> bool {
@@ -378,14 +407,26 @@ impl PcmSink for SpeakerSink {
         };
         let payload = expand_pcm(&resampled, self.player.channels)?;
         self.hold.append(&payload);
-        if !self.control.paused() {
-            let pending = self.hold.pending();
-            if pending > 0 {
-                let chunk = self.hold.pull(pending.min(self.player.rate as usize * 4));
-                self.player.write_pcm(&chunk);
-            }
-        }
+        self.pump();
         Ok(())
+    }
+}
+
+impl SpeakerSink {
+    pub fn pump(&mut self) {
+        if self.control.paused() || self.control.cancelled() {
+            return;
+        }
+        let pending = self.hold.pending();
+        if pending > 0 {
+            let chunk = self.hold.pull(pending.min(self.player.rate as usize * 4));
+            self.player.write_pcm(&chunk);
+        }
+        let frames = self.player.played.load(Ordering::SeqCst) / (self.player.channels as u32 * 2);
+        if self.player.rate > 0 {
+            self.control
+                .note_played(frames.saturating_mul(1000) / self.player.rate as u32);
+        }
     }
 }
 

@@ -135,4 +135,21 @@ fn layered_bitmap_is_premultiplied_and_list_can_scroll() {
     assert_eq!(key_scroll_rows(0x22, VISIBLE_ROWS), Some(7));
     assert_eq!(scroll_by(12, VISIBLE_ROWS, 0, -1), 0);
     assert_eq!(scroll_by(12, VISIBLE_ROWS, 5, 7), 5);
+    let snap = soundcore_work_mic::preview::PreviewSnapshot {
+        file_id: 3,
+        active: true,
+        paused: false,
+        phase: "transfer".into(),
+        transfer: 0.4,
+        played_ms: 12_000,
+        duration_ms: 42_000,
+        detail: String::new(),
+    };
+    let text = soundcore_work_mic::tray_model::preview_status(&snap);
+    assert!(text.contains("正在从豆里读取"));
+    assert!(text.contains("已读取 40%"));
+    let mut paused = snap.clone();
+    paused.paused = true;
+    paused.phase = "paused".into();
+    assert!(soundcore_work_mic::tray_model::preview_status(&paused).starts_with("已暂停"));
 }

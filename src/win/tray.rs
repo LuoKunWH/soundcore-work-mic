@@ -46,6 +46,7 @@ pub struct TrayHandle {
     pub rec_status: String,
     stop: Arc<AtomicBool>,
     previewing: Arc<AtomicBool>,
+    preview_ctrl: Arc<Mutex<Option<Arc<PreviewControl>>>>,
     hwnd: isize,
 }
 
@@ -224,17 +225,47 @@ impl TrayHandle {
             return;
         }
         self.previewing.store(true, Ordering::SeqCst);
-        let control = Arc::new(PreviewControl::new(file_id, duration_ms));
+        self.rec_status.clear();
+        let control = Arc::new(PreviewControl::new(file_id, duration_ms).with_change(|| {
+            crate::win::ui::notify_preview_progress();
+        }));
+        *self.preview_ctrl.lock().unwrap() = Some(control.clone());
         let previewing = self.previewing.clone();
+        let preview_ctrl = self.preview_ctrl.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let _ = runtime.block_on(run_preview(file_id, control, Arc::new(|line| log_line(line))));
+            let outcome = runtime.block_on(run_preview(file_id, control.clone(), Arc::new(|line| log_line(line))));
+            control.deactivate();
+            *preview_ctrl.lock().unwrap() = None;
             previewing.store(false, Ordering::SeqCst);
-            crate::win::ui::notify_preview_finished();
+            crate::win::ui::notify_preview_finished(outcome.reason, outcome.detail);
         });
+    }
+
+    pub fn preview_snapshot(&self) -> Option<crate::preview::PreviewSnapshot> {
+        self.preview_ctrl
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|control| control.snapshot())
+            .filter(|snap| snap.active)
+    }
+
+    pub fn preview_toggle(&mut self) {
+        if let Some(control) = self.preview_ctrl.lock().unwrap().as_ref() {
+            if control.snapshot().active {
+                control.toggle_pause();
+            }
+        }
+    }
+
+    pub fn preview_cancel(&mut self) {
+        if let Some(control) = self.preview_ctrl.lock().unwrap().as_ref() {
+            control.cancel();
+        }
     }
 }
 
@@ -345,6 +376,7 @@ pub fn run() -> i32 {
             rec_status: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             previewing: Arc::new(AtomicBool::new(false)),
+            preview_ctrl: Arc::new(Mutex::new(None)),
             hwnd: hwnd.0 as isize,
         }));
         *APP.lock().unwrap() = Some(handle);

@@ -168,10 +168,44 @@ pub async fn run_preview(
             }
         }
     };
+    if control.cancelled() {
+        return PreviewOutcome {
+            reason: "cancelled".into(),
+            slices: 0,
+            frames: 0,
+            detail: String::new(),
+        };
+    }
     let stop = Arc::new(AtomicBool::new(false));
-    let address = match scan_nearest(stop).await {
+    let stop_scan = stop.clone();
+    let control_scan = control.clone();
+    let scan_watch = tokio::spawn(async move {
+        while !stop_scan.load(Ordering::SeqCst) {
+            if control_scan.cancelled() {
+                stop_scan.store(true, Ordering::SeqCst);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let address = match scan_nearest(stop.clone()).await {
+        result => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = scan_watch.await;
+            result
+        }
+    };
+    let address = match address {
         Ok(address) => address,
         Err(err) => {
+            if control.cancelled() {
+                return PreviewOutcome {
+                    reason: "cancelled".into(),
+                    slices: 0,
+                    frames: 0,
+                    detail: String::new(),
+                };
+            }
             return PreviewOutcome {
                 reason: "disconnected".into(),
                 slices: 0,
@@ -183,6 +217,14 @@ pub async fn run_preview(
     let mut link = match connect(address).await {
         Ok(link) => link,
         Err(_) => {
+            if control.cancelled() {
+                return PreviewOutcome {
+                    reason: "cancelled".into(),
+                    slices: 0,
+                    frames: 0,
+                    detail: String::new(),
+                };
+            }
             return PreviewOutcome {
                 reason: "link_error".into(),
                 slices: 0,
@@ -213,6 +255,12 @@ pub async fn run_preview(
         sink.mark_complete();
         control.set_phase("play");
         while !control.cancelled() {
+            sink.pump();
+            if control.paused() {
+                control.set_phase("paused");
+            } else {
+                control.set_phase("play");
+            }
             if sink.drained() {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 break;
@@ -227,6 +275,33 @@ pub async fn run_preview(
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+        if control.cancelled() && !sink.drained() {
+            return PreviewOutcome {
+                reason: "cancelled".into(),
+                slices: result.slices,
+                frames: result.pcm_frames,
+                detail: String::new(),
+            };
+        }
+        return PreviewOutcome {
+            reason: result.stop_reason,
+            slices: result.slices,
+            frames: result.pcm_frames,
+            detail: result.detail,
+        };
+    }
+    if control.cancelled()
+        && matches!(
+            result.stop_reason.as_str(),
+            "timeout" | "cancelled" | "disconnected" | "stopped"
+        )
+    {
+        return PreviewOutcome {
+            reason: "cancelled".into(),
+            slices: result.slices,
+            frames: result.pcm_frames,
+            detail: result.detail,
+        };
     }
     PreviewOutcome {
         reason: result.stop_reason,
