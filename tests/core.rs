@@ -60,3 +60,10 @@ fn second_launch_does_not_start_another_bridge() {
 fn offline_self_test_passes() {
     soundcore_work_mic::selftest::run().unwrap();
 }
+
+#[test]
+fn preview_hint_is_the_full_sentence() {
+    let hint = soundcore_work_mic::tray_model::preview_hint();
+    assert!(hint.contains("从当前扬声器或耳机播放"));
+    assert!(hint.ends_with("不存成文件。"));
+}

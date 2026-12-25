@@ -22,6 +22,7 @@ const FONT_CANDIDATES: [&str; 5] = [
 struct Canvas {
     image: RgbaImage,
     font: Font,
+    clip: Option<(i32, i32, i32, i32, i32)>,
 }
 
 impl Canvas {
@@ -30,12 +31,22 @@ impl Canvas {
         Self {
             image: RgbaImage::from_pixel(width, height, Rgba([18, 22, 34, 255])),
             font,
+            clip: None,
         }
+    }
+
+    fn set_clip(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32) {
+        self.clip = Some((x, y, w, h, radius));
     }
 
     fn blend(&mut self, x: i32, y: i32, color: [u8; 4]) {
         if x < 0 || y < 0 {
             return;
+        }
+        if let Some((cx, cy, cw, ch, radius)) = self.clip {
+            if !inside_round(x, y, cx, cy, cw, ch, radius) {
+                return;
+            }
         }
         let (x, y) = (x as u32, y as u32);
         if x >= self.image.width() || y >= self.image.height() {
@@ -93,6 +104,48 @@ impl Canvas {
             }
             cursor += metrics.advance_width;
         }
+    }
+
+    fn text_width(&self, text: &str, size: f32) -> f32 {
+        text.chars()
+            .map(|ch| self.font.metrics(ch, size).advance_width)
+            .sum()
+    }
+
+    fn wrap_lines(&self, text: &str, size: f32, max_width: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        for ch in text.chars() {
+            let mut next = current.clone();
+            next.push(ch);
+            if !current.is_empty() && self.text_width(&next, size) > max_width {
+                lines.push(current);
+                current = ch.to_string();
+            } else {
+                current = next;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        lines
+    }
+
+    fn text_wrapped(
+        &mut self,
+        text: &str,
+        x: i32,
+        y: i32,
+        size: f32,
+        max_width: f32,
+        line_height: i32,
+        color: [u8; 4],
+    ) -> i32 {
+        let lines = self.wrap_lines(text, size, max_width);
+        for (index, line) in lines.iter().enumerate() {
+            self.text(line, x, y + index as i32 * line_height, size, color);
+        }
+        lines.len() as i32 * line_height
     }
 }
 
@@ -214,17 +267,9 @@ pub fn render_panel(
     notice: Option<&Notice>,
 ) -> Result<(), String> {
     let desktop = desktop(720, 520);
-    let panel_w = 280;
-    let panel_h = 318;
+    let panel_w = 300;
     let panel_x = 400;
     let panel_y = 160;
-    let mut image = glass_panel(&desktop, panel_x, panel_y, panel_w, panel_h);
-    let mut canvas = Canvas {
-        image: image.clone(),
-        font: load_font(),
-    };
-    canvas.image = image;
-    canvas.stroke_round(panel_x, panel_y, panel_w, panel_h, 16, [255, 255, 255, 90]);
     let view = state_view(state);
     let (tone, headline, hint) = if state == "idle" {
         if let Some(notice) = notice.filter(|item| item.sticky) {
@@ -235,6 +280,23 @@ pub fn render_panel(
     } else {
         (view.tone, view.headline, view.hint)
     };
+    let measure = Canvas {
+        image: RgbaImage::new(1, 1),
+        font: load_font(),
+        clip: None,
+    };
+    let hint_lines = measure.wrap_lines(hint, 12.0, (panel_w - 32) as f32).len().max(1) as i32;
+    let extra = (hint_lines - 1) * 16;
+    let panel_h = 318 + extra;
+    let mut image = glass_panel(&desktop, panel_x, panel_y, panel_w, panel_h);
+    let mut canvas = Canvas {
+        image: image.clone(),
+        font: load_font(),
+        clip: None,
+    };
+    canvas.image = image;
+    canvas.set_clip(panel_x, panel_y, panel_w, panel_h, 16);
+    canvas.stroke_round(panel_x, panel_y, panel_w, panel_h, 16, [255, 255, 255, 90]);
     let rgb = crate::tray_model::tone_rgb(tone);
     canvas.fill_round(
         panel_x + 16,
@@ -252,7 +314,7 @@ pub fn render_panel(
     canvas.text(TITLE, panel_x + 54, panel_y + 18, 13.0, [210, 214, 224, 255]);
     canvas.text(
         &version::label(false),
-        panel_x + 150,
+        panel_x + 168,
         panel_y + 16,
         11.0,
         [150, 156, 170, 255],
@@ -282,58 +344,68 @@ pub fn render_panel(
             },
         );
     }
-    canvas.text(hint, panel_x + 16, panel_y + 96, 12.0, [198, 202, 214, 255]);
+    canvas.text_wrapped(
+        hint,
+        panel_x + 16,
+        panel_y + 96,
+        12.0,
+        (panel_w - 32) as f32,
+        16,
+        [198, 202, 214, 255],
+    );
     let button_color = if view.button_primary {
         [47, 107, 255, 230]
     } else {
         [56, 60, 74, 220]
     };
-    canvas.fill_round(panel_x + 16, panel_y + 128, panel_w - 32, 32, 8, button_color);
+    canvas.fill_round(panel_x + 16, panel_y + 128 + extra, panel_w - 32, 32, 8, button_color);
     canvas.text(
         view.button,
-        panel_x + 100,
-        panel_y + 136,
+        panel_x + 110,
+        panel_y + 136 + extra,
         14.0,
         [255, 255, 255, 255],
     );
-    canvas.text("麦克风", panel_x + 16, panel_y + 176, 13.0, [198, 202, 214, 255]);
-    canvas.fill_round(panel_x + 96, panel_y + 170, 168, 28, 8, [50, 54, 68, 220]);
-    canvas.text("录音豆", panel_x + 112, panel_y + 176, 12.0, [255, 255, 255, 255]);
+    canvas.text("麦克风", panel_x + 16, panel_y + 176 + extra, 13.0, [198, 202, 214, 255]);
+    canvas.fill_round(panel_x + 116, panel_y + 170 + extra, 168, 28, 8, [50, 54, 68, 220]);
+    canvas.text("录音豆", panel_x + 132, panel_y + 176 + extra, 12.0, [255, 255, 255, 255]);
     canvas.text(
         "系统麦克风",
-        panel_x + 176,
-        panel_y + 176,
+        panel_x + 196,
+        panel_y + 176 + extra,
         12.0,
         [198, 202, 214, 255],
     );
     canvas.text(
         "当前默认录音设备",
         panel_x + 16,
-        panel_y + 208,
+        panel_y + 208 + extra,
         12.0,
         [160, 166, 180, 255],
     );
-    canvas.text(
+    canvas.text_wrapped(
         default_mic,
         panel_x + 16,
-        panel_y + 226,
+        panel_y + 226 + extra,
         13.0,
+        (panel_w - 32) as f32,
+        16,
         [255, 255, 255, 255],
     );
     canvas.text(
         "停后删录音",
         panel_x + 16,
-        panel_y + 252,
+        panel_y + 252 + extra,
         13.0,
         [198, 202, 214, 255],
     );
-    canvas.fill_round(panel_x + 96, panel_y + 246, 168, 28, 8, [50, 54, 68, 220]);
-    canvas.text("开", panel_x + 128, panel_y + 252, 12.0, [255, 255, 255, 255]);
-    canvas.text("关", panel_x + 204, panel_y + 252, 12.0, [198, 202, 214, 255]);
+    canvas.fill_round(panel_x + 116, panel_y + 246 + extra, 168, 28, 8, [50, 54, 68, 220]);
+    canvas.text("开", panel_x + 148, panel_y + 252 + extra, 12.0, [255, 255, 255, 255]);
+    canvas.text("关", panel_x + 224, panel_y + 252 + extra, 12.0, [198, 202, 214, 255]);
     canvas.text(
         "整理录音    声音设置    退出",
-        panel_x + 28,
-        panel_y + 286,
+        panel_x + 38,
+        panel_y + 286 + extra,
         12.0,
         [198, 202, 214, 255],
     );
@@ -355,16 +427,20 @@ pub fn render_recordings(path: &Path, rows: &[RecordingRow], preview: Option<&Pr
     let mut canvas = Canvas {
         image,
         font: load_font(),
+        clip: None,
     };
+    canvas.set_clip(win_x, win_y, win_w, win_h, 16);
     canvas.stroke_round(win_x, win_y, win_w, win_h, 16, [255, 255, 255, 90]);
     canvas.text("豆里的录音", win_x + 16, win_y + 16, 16.0, [255, 255, 255, 255]);
     canvas.fill_round(win_x + win_w - 80, win_y + 14, 64, 28, 8, [56, 60, 74, 220]);
     canvas.text("刷新", win_x + win_w - 64, win_y + 20, 13.0, [255, 255, 255, 255]);
-    canvas.text(
+    canvas.text_wrapped(
         &total_label(rows),
         win_x + 16,
         win_y + 50,
         12.0,
+        (win_w - 32) as f32,
+        16,
         [198, 202, 214, 255],
     );
     canvas.fill_round(win_x + 16, win_y + 78, win_w - 32, 280, 10, [28, 32, 44, 160]);
@@ -383,15 +459,25 @@ pub fn render_recordings(path: &Path, rows: &[RecordingRow], preview: Option<&Pr
         }
     }
     if let Some(preview) = preview {
-        canvas.text(
+        canvas.text_wrapped(
             &preview_status(preview),
             win_x + 16,
-            win_y + 370,
+            win_y + 368,
             12.0,
+            (win_w - 32) as f32,
+            16,
             [255, 255, 255, 255],
         );
     } else {
-        canvas.text(preview_hint(), win_x + 16, win_y + 370, 12.0, [160, 166, 180, 255]);
+        canvas.text_wrapped(
+            preview_hint(),
+            win_x + 16,
+            win_y + 368,
+            12.0,
+            (win_w - 32) as f32,
+            16,
+            [160, 166, 180, 255],
+        );
     }
     canvas.fill_round(win_x + 16, win_y + 430, 52, 28, 8, [56, 60, 74, 220]);
     canvas.text("全选", win_x + 26, win_y + 436, 12.0, [255, 255, 255, 255]);

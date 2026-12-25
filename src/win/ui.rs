@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK,
     FW_BOLD, FW_NORMAL, HBRUSH, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -97,6 +98,18 @@ fn text(hdc: windows::Win32::Graphics::Gdi::HDC, font: HFONT, value: &str, rect:
             &mut rect,
             DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
+        SelectObject(hdc, old);
+    }
+}
+
+fn text_wrap(hdc: windows::Win32::Graphics::Gdi::HDC, font: HFONT, value: &str, rect: RECT, color: u32) {
+    unsafe {
+        let old = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(color));
+        let mut wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut rect = rect;
+        DrawTextW(hdc, &mut wide, &mut rect, DT_WORDBREAK | DT_END_ELLIPSIS);
         SelectObject(hdc, old);
     }
 }
@@ -226,7 +239,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 0x00A8A296,
             );
             text(hdc, head_font, view.headline, RECT { left: 52, top: 30, right: 268, bottom: 52 }, 0x00FFFFFF);
-            text(hdc, body_font, view.hint, RECT { left: 16, top: 70, right: 264, bottom: 110 }, 0x00D6D2C8);
+            text_wrap(hdc, body_font, view.hint, RECT { left: 16, top: 70, right: 264, bottom: 110 }, 0x00D6D2C8);
             fill(hdc, RECT { left: 16, top: 118, right: 264, bottom: 150 }, 0x00FF6B2F);
             text(hdc, body_font, view.button, RECT { left: 16, top: 118, right: 264, bottom: 150 }, 0x00FFFFFF);
             text(hdc, body_font, "麦克风", RECT { left: 16, top: 160, right: 90, bottom: 186 }, 0x00D6D2C8);
@@ -245,11 +258,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 RECT { left: 16, top: 192, right: 264, bottom: 210 },
                 0x00A8A296,
             );
-            text(
+            text_wrap(
                 hdc,
                 body_font,
                 &model.default_mic,
-                RECT { left: 16, top: 210, right: 264, bottom: 232 },
+                RECT { left: 16, top: 210, right: 264, bottom: 246 },
                 0x00FFFFFF,
             );
             text(
@@ -375,11 +388,11 @@ unsafe extern "system" fn recordings_proc(
             );
             let state = REC_STATE.lock().unwrap();
             if let Some(state) = state.as_ref() {
-                text(
+                text_wrap(
                     hdc,
                     body_font,
                     &state.status,
-                    RECT { left: 16, top: 44, right: 360, bottom: 68 },
+                    RECT { left: 16, top: 44, right: 364, bottom: 76 },
                     0x00D6D2C8,
                 );
                 for (index, row) in state.rows.iter().take(8).enumerate() {
@@ -403,11 +416,11 @@ unsafe extern "system" fn recordings_proc(
                     }
                 }
             }
-            text(
+            text_wrap(
                 hdc,
                 body_font,
-                "点一行试听。蓝牙比较慢。不存成文件。",
-                RECT { left: 16, top: 430, right: 360, bottom: 456 },
+                crate::tray_model::preview_hint(),
+                RECT { left: 16, top: 368, right: 364, bottom: 424 },
                 0x00A8A296,
             );
             text(
