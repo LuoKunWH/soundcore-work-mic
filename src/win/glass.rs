@@ -26,7 +26,8 @@ use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, ShapeVisual,
     SpriteVisual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HMODULE, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -520,6 +521,15 @@ impl GlassSurface {
         shadow_pad: i32,
         radius: f32,
     ) -> Result<Self> {
+        unsafe {
+            let on = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &on as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
         let engine = get_engine()?;
         let c = &engine.compositor;
         let target: DesktopWindowTarget = unsafe {
