@@ -265,7 +265,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
 // ============================================================================
 
 struct Engine {
-    _queue: Option<DispatcherQueueController>,
     compositor: Compositor,
     d2d_factory: ID2D1Factory1,
     d2d_device: ID2D1Device,
@@ -275,9 +274,29 @@ struct Engine {
 }
 
 thread_local! {
+    // Keep DispatcherQueueController alive for the entire lifetime of the UI thread:
+    // dropping it posts WM_QUIT to the thread's Win32 message loop.
+    static DISPATCHER_QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
     static ENGINE: RefCell<Option<Rc<Engine>>> = const { RefCell::new(None) };
     static DWRITE_ONLY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
     static ACTIVE_SURFACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn ensure_dispatcher_queue() {
+    DISPATCHER_QUEUE.with(|slot| {
+        if slot.borrow().is_some() {
+            return;
+        }
+        if let Ok(q) = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+        } {
+            *slot.borrow_mut() = Some(q);
+        }
+    });
 }
 
 pub fn system_transparency_enabled() -> bool {
@@ -335,13 +354,8 @@ fn get_engine() -> Result<Rc<Engine>> {
 }
 
 fn init_engine() -> Result<Engine> {
+    ensure_dispatcher_queue();
     unsafe {
-        let queue = CreateDispatcherQueueController(DispatcherQueueOptions {
-            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_STA,
-        })
-        .ok();
         let compositor = Compositor::new()?;
         let d2d_factory: ID2D1Factory1 =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -353,7 +367,6 @@ fn init_engine() -> Result<Engine> {
             .CreateGraphicsDevice(&d2d_device)?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         Ok(Engine {
-            _queue: queue,
             compositor,
             d2d_factory,
             d2d_device,
@@ -575,9 +588,8 @@ impl GlassSurface {
         body.SetClip(&c.CreateGeometricClipWithGeometry(&clip_geo)?)?;
 
         // 2a. Blurred + color-vibrant desktop backdrop:
-        // - When Windows Transparency Effects are ON: live GPU HostBackdropBrush + Saturation(1.55)
+        // - When Windows Transparency Effects are ON: live GPU HostBackdropBrush + Saturation(1.85)
         // - When Windows Transparency Effects are OFF: fast blurred + saturated live screen backdrop
-        //   captured right behind the window before it appears (so glass stays genuinely translucent!).
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetSize(Vector2 {
             X: body_w as f32,
@@ -588,7 +600,7 @@ impl GlassSurface {
         if system_transparency_enabled() {
             if let Ok(host_brush) = c.CreateHostBackdropBrush() {
                 let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                let fx = SaturationEffect::new(src.cast::<IGraphicsEffectSource>()?, 1.55);
+                let fx = SaturationEffect::new(src.cast::<IGraphicsEffectSource>()?, 1.85);
                 if let Ok(factory) = c.CreateEffectFactory(&fx) {
                     if let Ok(effect_brush) = factory.CreateBrush() {
                         if effect_brush
@@ -613,7 +625,8 @@ impl GlassSurface {
             backdrop_brush = Some(sb);
         }
 
-        // 2b. Silky dark smoked glass vertical tint gradient (lets vibrant blur glow right through).
+        // 2b. Deep obsidian smoked-glass vertical tint: stays rich dark glass even over bright
+        // white apps while letting vibrant blurred colors glow right through.
         let tint = c.CreateSpriteVisual()?;
         tint.SetSize(Vector2 {
             X: body_w as f32,
@@ -626,13 +639,13 @@ impl GlassSurface {
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 0.0,
-                Rgba::new(13, 15, 24, 0.66).ui(),
+                Rgba::new(11, 13, 22, 0.76).ui(),
             )?)?;
         tint_brush
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 1.0,
-                Rgba::new(8, 10, 17, 0.74).ui(),
+                Rgba::new(7, 9, 16, 0.84).ui(),
             )?)?;
         tint.SetBrush(&tint_brush)?;
 
@@ -653,7 +666,8 @@ impl GlassSurface {
         body_kids.InsertAtTop(&tint)?;
         body_kids.InsertAtTop(&content_visual)?;
 
-        // 3. Top-to-bottom fading luminous 1px glass edge rim (catches light like crystal!).
+        // 3. Dual-layer Apple/Smooth crystal rim: crisp outer dark containment hairline +
+        // bright top-lit specular glass edge fading softly around the corners.
         let rim_visual = c.CreateShapeVisual()?;
         rim_visual.SetOffset(Vector3 {
             X: shadow_pad as f32,
@@ -665,17 +679,17 @@ impl GlassSurface {
             Y: body_h as f32,
         })?;
         let rim_geo = c.CreateRoundedRectangleGeometry()?;
-        rim_geo.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+        rim_geo.SetOffset(Vector2 { X: 0.75, Y: 0.75 })?;
         rim_geo.SetSize(Vector2 {
-            X: (body_w as f32 - 1.0).max(1.0),
-            Y: (body_h as f32 - 1.0).max(1.0),
+            X: (body_w as f32 - 1.5).max(1.0),
+            Y: (body_h as f32 - 1.5).max(1.0),
         })?;
         rim_geo.SetCornerRadius(Vector2 {
-            X: (radius - 0.5).max(1.0),
-            Y: (radius - 0.5).max(1.0),
+            X: (radius - 0.75).max(1.0),
+            Y: (radius - 0.75).max(1.0),
         })?;
         let rim_shape: CompositionSpriteShape = c.CreateSpriteShapeWithGeometry(&rim_geo)?;
-        rim_shape.SetStrokeThickness(1.0)?;
+        rim_shape.SetStrokeThickness(1.25)?;
         let rim_brush = c.CreateLinearGradientBrush()?;
         rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
@@ -683,19 +697,19 @@ impl GlassSurface {
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 0.0,
-                Rgba::white(0.34).ui(),
+                Rgba::white(0.44).ui(),
             )?)?;
         rim_brush
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
-                0.45,
-                Rgba::white(0.15).ui(),
+                0.28,
+                Rgba::white(0.20).ui(),
             )?)?;
         rim_brush
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 1.0,
-                Rgba::white(0.07).ui(),
+                Rgba::white(0.10).ui(),
             )?)?;
         rim_shape.SetStrokeBrush(&rim_brush)?;
         rim_visual.Shapes()?.Append(&rim_shape)?;
@@ -865,12 +879,12 @@ impl GlassSurface {
         self.rim_visual.SetOffset(offset)?;
         self.rim_visual.SetSize(bsize)?;
         self.rim_geo.SetSize(Vector2 {
-            X: (body_w as f32 - 1.0).max(1.0),
-            Y: (body_h as f32 - 1.0).max(1.0),
+            X: (body_w as f32 - 1.5).max(1.0),
+            Y: (body_h as f32 - 1.5).max(1.0),
         })?;
         self.rim_geo.SetCornerRadius(Vector2 {
-            X: (radius - 0.5).max(1.0),
-            Y: (radius - 0.5).max(1.0),
+            X: (radius - 0.75).max(1.0),
+            Y: (radius - 0.75).max(1.0),
         })?;
         if let Some(surface) = self.content_surface.as_ref() {
             let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
@@ -1220,16 +1234,16 @@ pub struct D2dCanvas<'a> {
 }
 
 impl<'a> D2dCanvas<'a> {
-    /// Subtle upper-edge glass sheen to give depth without muddying the live blur.
+    /// Subtle upper-edge glass light catch + delicate outer dark hairline framing.
     pub fn paint_top_sheen(&mut self, dpi: u32) {
-        let sheen_h = scale(52.0, dpi).min(self.height * 0.35);
+        let sheen_h = scale(64.0, dpi).min(self.height * 0.36);
         self.fill_rect_vgrad(
             0.0,
             0.0,
             self.width,
             sheen_h,
-            Rgba::new(226, 236, 255, 0.065),
-            Rgba::new(226, 236, 255, 0.0),
+            Rgba::new(220, 232, 255, 0.095),
+            Rgba::new(220, 232, 255, 0.0),
         );
     }
 

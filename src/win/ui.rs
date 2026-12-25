@@ -65,25 +65,32 @@ const WM_RECORDINGS_CHANGED: u32 = 0x8000 + 25;
 const TIMER_PANEL_TICK: usize = 1;
 const TIMER_TOAST_LIFE: usize = 1;
 
-// Smooth dark-glass tonal palette: soft layered translucency, zero harsh wireframes.
-const COL_TEXT_PRIMARY: Rgba = Rgba::hex(0xF6F6F8, 1.0);
-const COL_TEXT_SECONDARY: Rgba = Rgba::white(0.70);
-const COL_TEXT_MUTED: Rgba = Rgba::white(0.46);
+// Smooth / VisionOS obsidian-glass palette: rich depth, luminous edges, crisp contrast.
+const COL_TEXT_PRIMARY: Rgba = Rgba::hex(0xF8F9FC, 1.0);
+const COL_TEXT_SECONDARY: Rgba = Rgba::white(0.72);
+const COL_TEXT_MUTED: Rgba = Rgba::white(0.48);
 const COL_TEXT_DISABLED: Rgba = Rgba::white(0.28);
 
-const COL_CARD: Rgba = Rgba::white(0.068);
-const COL_TRACK: Rgba = Rgba::white(0.085);
-const COL_RAISED: Rgba = Rgba::white(0.18);
-const COL_RAISED_HOVER: Rgba = Rgba::white(0.22);
+const COL_CARD: Rgba = Rgba::white(0.058);
+const COL_CARD_RIM: Rgba = Rgba::white(0.085);
+const COL_TRACK: Rgba = Rgba::new(0, 0, 0, 0.30);
+const COL_TRACK_RIM: Rgba = Rgba::white(0.075);
+const COL_RAISED_TOP: Rgba = Rgba::white(0.21);
+const COL_RAISED_BOT: Rgba = Rgba::white(0.13);
+const COL_RAISED_HOVER: Rgba = Rgba::white(0.25);
+const COL_RAISED_RIM: Rgba = Rgba::white(0.22);
 
-const COL_BTN: Rgba = Rgba::white(0.10);
-const COL_BTN_HOVER: Rgba = Rgba::white(0.165);
-const COL_BTN_PRESS: Rgba = Rgba::white(0.07);
-const COL_BTN_DISABLED: Rgba = Rgba::white(0.045);
+const COL_BTN: Rgba = Rgba::white(0.09);
+const COL_BTN_HOVER: Rgba = Rgba::white(0.155);
+const COL_BTN_PRESS: Rgba = Rgba::white(0.06);
+const COL_BTN_RIM: Rgba = Rgba::white(0.11);
+const COL_BTN_DISABLED: Rgba = Rgba::white(0.04);
 
 const COL_DIVIDER: Rgba = Rgba::white(0.085);
-const COL_ACCENT: u32 = 0x6F8CFF;
-const COL_DANGER: u32 = 0xEA5460;
+const COL_ACCENT_TOP: u32 = 0x5282FF;
+const COL_ACCENT_BOT: u32 = 0x3A66F0;
+const COL_ACCENT: u32 = 0x4E7CFF;
+const COL_DANGER: u32 = 0xF25C68;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PanelModel {
@@ -482,7 +489,7 @@ fn draw_panel_canvas(
         COL_TEXT_SECONDARY,
     );
 
-    // Primary CTA button (Smooth luminous pill, no wireframe)
+    // Primary CTA button (luminous sapphire glass pill with white bold text & specular top edge)
     if let Some(cta) = layout.items.first() {
         let active = cta.enabled && hover == 0;
         let down = active && pressed == 0;
@@ -492,21 +499,30 @@ fn draw_panel_canvas(
         } else if view.button_primary {
             let (top, bot) = if down {
                 (
-                    Rgba::hex(shade_rgb(COL_ACCENT, 0.88), 0.95),
-                    Rgba::hex(shade_rgb(COL_ACCENT, 0.76), 0.96),
+                    Rgba::hex(shade_rgb(COL_ACCENT_TOP, 0.86), 0.96),
+                    Rgba::hex(shade_rgb(COL_ACCENT_BOT, 0.84), 0.98),
                 )
             } else if active {
                 (
-                    Rgba::hex(shade_rgb(COL_ACCENT, 1.08), 0.98),
-                    Rgba::hex(shade_rgb(COL_ACCENT, 0.94), 0.98),
+                    Rgba::hex(shade_rgb(COL_ACCENT_TOP, 1.09), 0.98),
+                    Rgba::hex(shade_rgb(COL_ACCENT_BOT, 1.06), 0.98),
                 )
             } else {
                 (
-                    Rgba::hex(COL_ACCENT, 0.92),
-                    Rgba::hex(shade_rgb(COL_ACCENT, 0.84), 0.94),
+                    Rgba::hex(COL_ACCENT_TOP, 0.94),
+                    Rgba::hex(COL_ACCENT_BOT, 0.96),
                 )
             };
             canvas.fill_round_rect_vgrad(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, top, bot);
+            canvas.stroke_round_rect(
+                cta.rect.x,
+                cta.rect.y,
+                cta.rect.w,
+                cta.rect.h,
+                r,
+                s(1.0).max(1.0),
+                Rgba::white(0.24),
+            );
         } else {
             let fill = if down {
                 COL_BTN_PRESS
@@ -516,6 +532,15 @@ fn draw_panel_canvas(
                 COL_BTN
             };
             canvas.fill_round_rect(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, fill);
+            canvas.stroke_round_rect(
+                cta.rect.x,
+                cta.rect.y,
+                cta.rect.w,
+                cta.rect.h,
+                r,
+                s(1.0).max(1.0),
+                COL_BTN_RIM,
+            );
         }
         canvas.draw_text_line(
             view.button,
@@ -527,8 +552,6 @@ fn draw_panel_canvas(
             true,
             if !cta.enabled {
                 COL_TEXT_DISABLED
-            } else if view.button_primary {
-                Rgba::hex(0x0B1022, 0.96)
             } else {
                 COL_TEXT_PRIMARY
             },
@@ -536,9 +559,18 @@ fn draw_panel_canvas(
         );
     }
 
-    // Soft borderless segmented tracks (Mic + Auto Clean)
+    // Recessed glass wells (Mic + Auto Clean)
     for track in [layout.mic_track_box, layout.clean_track_box] {
         canvas.fill_round_rect(track.x, track.y, track.w, track.h, s(10.0), COL_TRACK);
+        canvas.stroke_round_rect(
+            track.x,
+            track.y,
+            track.w,
+            track.h,
+            s(10.0),
+            s(1.0).max(1.0),
+            COL_TRACK_RIM,
+        );
     }
 
     canvas.draw_text_line(
@@ -564,9 +596,18 @@ fn draw_panel_canvas(
         TextAlign::Left,
     );
 
-    // Current default recording device soft frosted tile (Smooth card style, zero wireframe!)
+    // Current default recording device etched glass tile
     let card = layout.device_card_box;
     canvas.fill_round_rect(card.x, card.y, card.w, card.h, s(12.0), COL_CARD);
+    canvas.stroke_round_rect(
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        s(12.0),
+        s(1.0).max(1.0),
+        COL_CARD_RIM,
+    );
     let dev_pad_x = s(13.0);
     canvas.draw_text_line(
         "当前默认录音设备",
@@ -603,14 +644,12 @@ fn draw_panel_canvas(
             let r = s(7.5);
             let on = segment_active(item.name, model);
             if on {
-                canvas.fill_round_rect(
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    r,
-                    if is_hover { COL_RAISED_HOVER } else { COL_RAISED },
-                );
+                if is_hover {
+                    canvas.fill_round_rect(bx, by, bw, bh, r, COL_RAISED_HOVER);
+                } else {
+                    canvas.fill_round_rect_vgrad(bx, by, bw, bh, r, COL_RAISED_TOP, COL_RAISED_BOT);
+                }
+                canvas.stroke_round_rect(bx, by, bw, bh, r, s(1.0).max(1.0), COL_RAISED_RIM);
             } else if is_hover {
                 canvas.fill_round_rect(
                     bx,
@@ -618,7 +657,7 @@ fn draw_panel_canvas(
                     bw,
                     bh,
                     r,
-                    if is_down { Rgba::white(0.05) } else { Rgba::white(0.08) },
+                    if is_down { Rgba::white(0.05) } else { Rgba::white(0.09) },
                 );
             }
             let label = match item.name {
@@ -1700,9 +1739,10 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         TextAlign::Left,
     );
 
-    // Soft borderless frosted list tile (Smooth tonal style, zero heavy dark box!)
+    // Recessed frosted list surface with subtle etched edge
     let lb = layout.list_box;
-    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), COL_CARD);
+    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), Rgba::new(0, 0, 0, 0.24));
+    canvas.stroke_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), s(1.0).max(1.0), COL_CARD_RIM);
 
     let shown: Vec<&RecordingRow> = state
         .rows
@@ -1777,7 +1817,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                 canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.08));
             } else if state.checked.contains(&row.file_id) {
                 canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::hex(COL_ACCENT, 0.96));
-                canvas.draw_checkmark(cbx, cby, cb_size, Rgba::hex(0x0B1022, 0.96));
+                canvas.draw_checkmark(cbx, cby, cb_size, Rgba::white(0.98));
             } else {
                 canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.07));
                 canvas.stroke_round_rect(
@@ -2023,15 +2063,36 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                 canvas.draw_line(cx - d, cy, cx + d, cy, s(1.4).max(1.2), col);
             }
             "delete_all" => {
+                // Refined translucent ruby-glass destructive pill (vivid crimson on hover)
                 if item.enabled {
-                    let fill = if down {
-                        Rgba::hex(shade_rgb(COL_DANGER, 0.86), 0.90)
+                    let (fill, rim, txt) = if down {
+                        (Rgba::hex(COL_DANGER, 0.85), Rgba::white(0.24), COL_TEXT_PRIMARY)
                     } else if active {
-                        Rgba::hex(shade_rgb(COL_DANGER, 1.06), 0.92)
+                        (Rgba::hex(COL_DANGER, 0.72), Rgba::hex(0xFF99A2, 0.45), COL_TEXT_PRIMARY)
                     } else {
-                        Rgba::hex(COL_DANGER, 0.82)
+                        (Rgba::hex(COL_DANGER, 0.22), Rgba::hex(0xFF8A94, 0.34), Rgba::hex(0xFF9AA3, 1.0))
                     };
                     canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, fill);
+                    canvas.stroke_round_rect(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        r,
+                        s(1.0).max(1.0),
+                        rim,
+                    );
+                    canvas.draw_text_line(
+                        "一键清理全部录音",
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        s(12.5),
+                        true,
+                        txt,
+                        TextAlign::Center,
+                    );
                 } else {
                     canvas.fill_round_rect(
                         item.rect.x,
@@ -2041,39 +2102,35 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         r,
                         COL_BTN_DISABLED,
                     );
+                    canvas.draw_text_line(
+                        "一键清理全部录音",
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        s(12.5),
+                        true,
+                        COL_TEXT_DISABLED,
+                        TextAlign::Center,
+                    );
                 }
-                canvas.draw_text_line(
-                    "一键清理全部录音",
-                    item.rect.x,
-                    item.rect.y,
-                    item.rect.w,
-                    item.rect.h,
-                    s(12.5),
-                    true,
-                    if item.enabled {
-                        COL_TEXT_PRIMARY
-                    } else {
-                        COL_TEXT_DISABLED
-                    },
-                    TextAlign::Center,
-                );
             }
             "delete" | "pause" => {
                 if item.enabled {
                     let (top, bot) = if down {
                         (
-                            Rgba::hex(shade_rgb(COL_ACCENT, 0.88), 0.95),
-                            Rgba::hex(shade_rgb(COL_ACCENT, 0.76), 0.96),
+                            Rgba::hex(shade_rgb(COL_ACCENT_TOP, 0.86), 0.96),
+                            Rgba::hex(shade_rgb(COL_ACCENT_BOT, 0.84), 0.98),
                         )
                     } else if active {
                         (
-                            Rgba::hex(shade_rgb(COL_ACCENT, 1.08), 0.98),
-                            Rgba::hex(shade_rgb(COL_ACCENT, 0.94), 0.98),
+                            Rgba::hex(shade_rgb(COL_ACCENT_TOP, 1.08), 0.98),
+                            Rgba::hex(shade_rgb(COL_ACCENT_BOT, 1.05), 0.98),
                         )
                     } else {
                         (
-                            Rgba::hex(COL_ACCENT, 0.92),
-                            Rgba::hex(shade_rgb(COL_ACCENT, 0.84), 0.94),
+                            Rgba::hex(COL_ACCENT_TOP, 0.94),
+                            Rgba::hex(COL_ACCENT_BOT, 0.96),
                         )
                     };
                     canvas.fill_round_rect_vgrad(
@@ -2084,6 +2141,15 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         r,
                         top,
                         bot,
+                    );
+                    canvas.stroke_round_rect(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        r,
+                        s(1.0).max(1.0),
+                        Rgba::white(0.24),
                     );
                 } else {
                     canvas.fill_round_rect(
@@ -2115,7 +2181,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                     s(12.0),
                     item.enabled,
                     if item.enabled {
-                        Rgba::hex(0x0B1022, 0.96)
+                        COL_TEXT_PRIMARY
                     } else {
                         COL_TEXT_DISABLED
                     },
@@ -2133,6 +2199,17 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                     COL_BTN
                 };
                 canvas.fill_round_rect(item.rect.x, item.rect.y, item.rect.w, item.rect.h, r, fill);
+                if item.enabled {
+                    canvas.stroke_round_rect(
+                        item.rect.x,
+                        item.rect.y,
+                        item.rect.w,
+                        item.rect.h,
+                        r,
+                        s(1.0).max(1.0),
+                        COL_BTN_RIM,
+                    );
+                }
                 let label = match item.name {
                     "refresh" => "刷新",
                     "select_all" => "全选",
