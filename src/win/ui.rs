@@ -48,12 +48,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const PANEL_DIP_W: f32 = 336.0;
-const REC_DIP_W: f32 = 432.0;
-const REC_DIP_H: f32 = 576.0;
-const SHADOW_DIP: f32 = 26.0;
-const PANEL_RADIUS_DIP: f32 = 20.0;
-const TOAST_RADIUS_DIP: f32 = 16.0;
+const PANEL_DIP_W: f32 = 268.0;
+const REC_DIP_W: f32 = 348.0;
+const REC_DIP_H: f32 = 446.0;
+const SHADOW_DIP: f32 = 18.0;
+const PANEL_RADIUS_DIP: f32 = 15.0;
+const TOAST_RADIUS_DIP: f32 = 13.0;
 
 const WM_PREVIEW_DONE: u32 = 0x8000 + 20;
 const WM_PREVIEW_PROGRESS: u32 = 0x8000 + 21;
@@ -172,23 +172,23 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
     let width = scale_i(PANEL_DIP_W, dpi);
     let shadow_pad = scale_i(SHADOW_DIP, dpi);
     let radius = s(PANEL_RADIUS_DIP);
-    let pad = s(20.0);
+    let pad = s(14.0);
     let inner = width as f32 - pad * 2.0;
-    let badge_size = s(36.0);
+    let badge_size = s(26.0);
 
     let (_tone, _headline, hint, view) = panel_content(model);
 
-    let hint_px = s(12.0);
-    let hint_line_h = s(17.5);
+    let hint_px = s(10.5);
+    let hint_line_h = s(14.5);
     let mut hint_lines = wrap_text_px(hint, hint_px, false, inner);
     if hint_lines.is_empty() {
         hint_lines.push(hint.to_string());
     }
 
-    let dev_pad_x = s(13.0);
-    let dev_pad_y = s(10.0);
-    let dev_px = s(12.5);
-    let dev_line_h = s(18.0);
+    let dev_pad_x = s(10.0);
+    let dev_pad_y = s(6.5);
+    let dev_px = s(10.5);
+    let dev_line_h = s(14.5);
     let dev_text = if model.default_mic.trim().is_empty() {
         "读不到当前默认录音设备"
     } else {
@@ -204,15 +204,15 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         dev_lines.push(dev_text.to_string());
     }
 
-    let mut y = pad + badge_size + s(16.0);
+    let mut y = pad + badge_size + s(10.0);
     let step_y = y;
-    y += s(4.0) + s(7.0) + s(15.0) + s(11.0);
+    y += s(2.5) + s(4.0) + s(12.5) + s(8.0);
 
     let hint_y = y;
-    y += (hint_lines.len() as f32 * hint_line_h).max(hint_line_h) + s(14.0);
+    y += (hint_lines.len() as f32 * hint_line_h).max(hint_line_h) + s(9.5);
 
     let mut items = Vec::with_capacity(9);
-    let cta_h = s(36.0);
+    let cta_h = s(29.0);
     items.push(HitItem {
         name: "primary",
         rect: BoxF {
@@ -223,10 +223,10 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: view.button_enabled,
     });
-    y += cta_h + s(14.0);
+    y += cta_h + s(10.0);
 
-    let row_h = s(32.0);
-    let switch_w = s(180.0);
+    let row_h = s(25.0);
+    let switch_w = s(144.0);
     let switch_x = pad + inner - switch_w;
     let half_w = switch_w * 0.5;
 
@@ -234,7 +234,7 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
     let mic_label_box = BoxF {
         x: pad,
         y,
-        w: switch_x - pad - s(8.0),
+        w: switch_x - pad - s(6.0),
         h: row_h,
     };
     let mic_track_box = BoxF {
@@ -263,10 +263,10 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: sys_ok,
     });
-    y += row_h + s(12.0);
+    y += row_h + s(8.0);
 
-    let dev_caption_h = s(14.0);
-    let dev_caption_gap = s(5.0);
+    let dev_caption_h = s(11.5);
+    let dev_caption_gap = s(2.5);
     let dev_text_h = (dev_lines.len() as f32 * dev_line_h).max(dev_line_h);
     let dev_card_h = dev_pad_y + dev_caption_h + dev_caption_gap + dev_text_h + dev_pad_y;
     let device_card_box = BoxF {
@@ -277,12 +277,12 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
     };
     let device_caption_y = y + dev_pad_y;
     let device_text_y = device_caption_y + dev_caption_h + dev_caption_gap;
-    y += dev_card_h + s(12.0);
+    y += dev_card_h + s(8.0);
 
     let clean_label_box = BoxF {
         x: pad,
         y,
-        w: switch_x - pad - s(8.0),
+        w: switch_x - pad - s(6.0),
         h: row_h,
     };
     let clean_track_box = BoxF {
@@ -311,13 +311,13 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
         },
         enabled: true,
     });
-    y += row_h + s(14.0);
+    y += row_h + s(9.0);
 
     let divider_y = y;
-    y += s(1.0) + s(9.0);
+    y += s(1.0) + s(5.0);
 
-    let footer_h = s(30.0);
-    let footer_pad_x = s(12.0);
+    let footer_h = s(24.0);
+    let footer_pad_x = s(8.0);
     let footer_gap = s(4.0);
     let cell_w = (width as f32 - footer_pad_x * 2.0 - footer_gap * 2.0) / 3.0;
     for (idx, name) in ["recordings", "settings", "exit"].iter().enumerate() {
@@ -332,7 +332,7 @@ fn compute_panel_layout(model: &PanelModel, dpi: u32) -> PanelLayout {
             enabled: true,
         });
     }
-    y += footer_h + s(12.0);
+    y += footer_h + s(7.0);
 
     PanelLayout {
         width,
@@ -391,20 +391,20 @@ fn draw_panel_canvas(
     canvas.paint_top_sheen(dpi);
 
     // Header: Bean badge + title + version + headline + elapsed
-    canvas.draw_bean_badge(pad, pad, layout.badge_size, tone);
+    canvas.draw_bean_badge(pad, pad + s(1.5), layout.badge_size, tone);
 
-    let text_x = pad + layout.badge_size + s(12.0);
+    let text_x = pad + layout.badge_size + s(9.0);
     let right_x = layout.width as f32 - pad;
-    let title_h = s(15.0);
+    let title_h = s(12.0);
     let ver = version::label(false);
-    let ver_w = (measure_text_px(&ver, s(10.5), false) + s(6.0)).min(inner * 0.48);
+    let ver_w = (measure_text_px(&ver, s(8.5), false) + s(4.0)).min(inner * 0.48);
     canvas.draw_text_line(
         &ver,
         right_x - ver_w,
-        pad + s(1.0),
+        pad,
         ver_w,
         title_h,
-        s(10.5),
+        s(8.5),
         false,
         COL_TEXT_MUTED,
         TextAlign::Right,
@@ -412,32 +412,32 @@ fn draw_panel_canvas(
     canvas.draw_text_line(
         TITLE,
         text_x,
-        pad,
-        (right_x - ver_w - text_x - s(6.0)).max(s(40.0)),
+        pad - s(0.5),
+        (right_x - ver_w - text_x - s(4.0)).max(s(40.0)),
         title_h,
-        s(11.5),
+        s(9.5),
         false,
         COL_TEXT_SECONDARY,
         TextAlign::Left,
     );
 
-    let head_y = pad + title_h + s(2.0);
-    let head_h = s(22.0);
+    let head_y = pad + title_h + s(0.5);
+    let head_h = s(17.0);
     let mut elapsed_w = 0.0f32;
     if !model.elapsed.is_empty() {
-        elapsed_w = measure_text_px(&model.elapsed, s(12.5), false) + s(6.0);
+        elapsed_w = measure_text_px(&model.elapsed, s(10.5), false) + s(4.0);
         canvas.draw_text_line(
             &model.elapsed,
             right_x - elapsed_w,
             head_y,
             elapsed_w,
             head_h,
-            s(12.5),
+            s(10.5),
             false,
             COL_TEXT_SECONDARY,
             TextAlign::Right,
         );
-        elapsed_w += s(6.0);
+        elapsed_w += s(4.0);
     }
     canvas.draw_text_line(
         headline,
@@ -445,16 +445,16 @@ fn draw_panel_canvas(
         head_y,
         (right_x - elapsed_w - text_x).max(s(40.0)),
         head_h,
-        s(16.0),
+        s(13.5),
         true,
         COL_TEXT_PRIMARY,
         TextAlign::Left,
     );
 
     // 3-step sleek glass pill track
-    let gap = s(6.0);
+    let gap = s(5.0);
     let seg_w = (inner - gap * 2.0) / 3.0;
-    let bar_h = s(4.0);
+    let bar_h = s(2.5);
     for idx in 0..3 {
         let sx = pad + idx as f32 * (seg_w + gap);
         let lit = (idx as i32) < view.step;
@@ -467,10 +467,10 @@ fn draw_panel_canvas(
         canvas.draw_text_line(
             STEPS[idx],
             sx,
-            layout.step_y + bar_h + s(5.0),
+            layout.step_y + bar_h + s(3.5),
             seg_w,
-            s(15.0),
-            s(11.0),
+            s(12.5),
+            s(9.5),
             lit,
             if lit { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
             TextAlign::Left,
@@ -484,7 +484,7 @@ fn draw_panel_canvas(
         layout.hint_y,
         inner,
         layout.hint_line_h,
-        s(12.0),
+        s(10.5),
         false,
         COL_TEXT_SECONDARY,
     );
@@ -493,7 +493,7 @@ fn draw_panel_canvas(
     if let Some(cta) = layout.items.first() {
         let active = cta.enabled && hover == 0;
         let down = active && pressed == 0;
-        let r = s(10.0);
+        let r = s(8.0);
         if !cta.enabled {
             canvas.fill_round_rect(cta.rect.x, cta.rect.y, cta.rect.w, cta.rect.h, r, COL_BTN_DISABLED);
         } else if view.button_primary {
@@ -548,7 +548,7 @@ fn draw_panel_canvas(
             cta.rect.y,
             cta.rect.w,
             cta.rect.h,
-            s(13.0),
+            s(11.5),
             true,
             if !cta.enabled {
                 COL_TEXT_DISABLED
@@ -561,13 +561,13 @@ fn draw_panel_canvas(
 
     // Recessed glass wells (Mic + Auto Clean)
     for track in [layout.mic_track_box, layout.clean_track_box] {
-        canvas.fill_round_rect(track.x, track.y, track.w, track.h, s(10.0), COL_TRACK);
+        canvas.fill_round_rect(track.x, track.y, track.w, track.h, s(7.5), COL_TRACK);
         canvas.stroke_round_rect(
             track.x,
             track.y,
             track.w,
             track.h,
-            s(10.0),
+            s(7.5),
             s(1.0).max(1.0),
             COL_TRACK_RIM,
         );
@@ -579,7 +579,7 @@ fn draw_panel_canvas(
         layout.mic_label_box.y,
         layout.mic_label_box.w,
         layout.mic_label_box.h,
-        s(12.5),
+        s(10.5),
         false,
         COL_TEXT_SECONDARY,
         TextAlign::Left,
@@ -590,7 +590,7 @@ fn draw_panel_canvas(
         layout.clean_label_box.y,
         layout.clean_label_box.w,
         layout.clean_label_box.h,
-        s(12.5),
+        s(10.5),
         false,
         COL_TEXT_SECONDARY,
         TextAlign::Left,
@@ -598,24 +598,24 @@ fn draw_panel_canvas(
 
     // Current default recording device etched glass tile
     let card = layout.device_card_box;
-    canvas.fill_round_rect(card.x, card.y, card.w, card.h, s(12.0), COL_CARD);
+    canvas.fill_round_rect(card.x, card.y, card.w, card.h, s(9.0), COL_CARD);
     canvas.stroke_round_rect(
         card.x,
         card.y,
         card.w,
         card.h,
-        s(12.0),
+        s(9.0),
         s(1.0).max(1.0),
         COL_CARD_RIM,
     );
-    let dev_pad_x = s(13.0);
+    let dev_pad_x = s(10.0);
     canvas.draw_text_line(
         "当前默认录音设备",
         card.x + dev_pad_x,
         layout.device_caption_y,
         card.w - dev_pad_x * 2.0,
-        s(14.0),
-        s(10.5),
+        s(11.5),
+        s(9.0),
         false,
         COL_TEXT_MUTED,
         TextAlign::Left,
@@ -626,13 +626,13 @@ fn draw_panel_canvas(
         layout.device_text_y,
         card.w - dev_pad_x * 2.0,
         layout.device_line_h,
-        s(12.5),
+        s(10.5),
         false,
         COL_TEXT_PRIMARY,
     );
 
     // Segments & footer buttons
-    let inset = s(3.0);
+    let inset = s(2.0);
     for (idx, item) in layout.items.iter().enumerate().skip(1) {
         let is_hover = item.enabled && hover == idx as i32;
         let is_down = is_hover && pressed == idx as i32;
@@ -641,7 +641,7 @@ fn draw_panel_canvas(
             let by = item.rect.y + inset;
             let bw = item.rect.w - inset * 2.0;
             let bh = item.rect.h - inset * 2.0;
-            let r = s(7.5);
+            let r = s(5.5);
             let on = segment_active(item.name, model);
             if on {
                 if is_hover {
@@ -674,7 +674,7 @@ fn draw_panel_canvas(
             } else {
                 COL_TEXT_SECONDARY
             };
-            canvas.draw_text_line(label, bx, by, bw, bh, s(12.0), on, color, TextAlign::Center);
+            canvas.draw_text_line(label, bx, by, bw, bh, s(10.0), on, color, TextAlign::Center);
         } else {
             if is_hover {
                 canvas.fill_round_rect(
@@ -682,7 +682,7 @@ fn draw_panel_canvas(
                     item.rect.y,
                     item.rect.w,
                     item.rect.h,
-                    s(8.0),
+                    s(6.5),
                     if is_down { COL_BTN_PRESS } else { COL_BTN },
                 );
             }
@@ -703,7 +703,7 @@ fn draw_panel_canvas(
                 item.rect.y,
                 item.rect.w,
                 item.rect.h,
-                s(12.0),
+                s(10.5),
                 false,
                 color,
                 TextAlign::Center,
@@ -1460,9 +1460,9 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     let height = scale_i(REC_DIP_H, dpi);
     let shadow_pad = scale_i(SHADOW_DIP, dpi);
     let radius = s(PANEL_RADIUS_DIP);
-    let pad = s(20.0);
+    let pad = s(14.0);
     let right = width as f32 - pad;
-    let header_h = s(52.0);
+    let header_h = s(40.0);
 
     let preview = state.preview.as_ref().filter(|p| p.active);
     let idle = can_manage(state.bridging, state.busy, preview.is_some());
@@ -1470,12 +1470,12 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     let mut items = Vec::with_capacity(10);
 
     // Custom frameless window controls (top-right): Refresh pill, Minimize (—), Close (×)
-    let win_btn_s = s(28.0);
-    let btn_y = s(14.0);
+    let win_btn_s = s(24.0);
+    let btn_y = s(9.0);
     let close_x = right - win_btn_s;
-    let min_x = close_x - s(6.0) - win_btn_s;
-    let refresh_w = s(56.0);
-    let refresh_x = min_x - s(8.0) - refresh_w;
+    let min_x = close_x - s(4.0) - win_btn_s;
+    let refresh_w = s(46.0);
+    let refresh_x = min_x - s(6.0) - refresh_w;
 
     items.push(HitItem {
         name: "close",
@@ -1510,17 +1510,17 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
 
     // Bottom buttons: Delete All + Toolbar row
     let bottom = height as f32 - pad;
-    let clean_h = s(36.0);
-    let tool_h = s(32.0);
+    let clean_h = s(28.0);
+    let tool_h = s(26.0);
     let clean_y = bottom - clean_h;
-    let tools_y = clean_y - s(10.0) - tool_h;
+    let tools_y = clean_y - s(7.0) - tool_h;
 
     let selectable_count = state.rows.iter().filter(|r| !r.open).count();
     let has_mic = state.rows.iter().any(|r| !r.open && r.mic);
 
-    let sel_all_w = s(54.0);
-    let sel_mic_w = s(106.0);
-    let del_sel_w = s(114.0);
+    let sel_all_w = s(44.0);
+    let sel_mic_w = s(88.0);
+    let del_sel_w = s(96.0);
     items.push(HitItem {
         name: "select_all",
         rect: BoxF {
@@ -1534,7 +1534,7 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     items.push(HitItem {
         name: "select_mic",
         rect: BoxF {
-            x: pad + sel_all_w + s(8.0),
+            x: pad + sel_all_w + s(6.0),
             y: tools_y,
             w: sel_mic_w,
             h: tool_h,
@@ -1563,8 +1563,8 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     });
 
     // Preview deck or hint strip
-    let band_h = s(if preview.is_some() { 102.0 } else { 54.0 });
-    let band_y = tools_y - s(12.0) - band_h;
+    let band_h = s(if preview.is_some() { 86.0 } else { 46.0 });
+    let band_y = tools_y - s(8.0) - band_h;
     let preview_box = BoxF {
         x: pad,
         y: band_y,
@@ -1573,10 +1573,10 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
     };
 
     if preview.is_some() {
-        let bw = s(68.0);
-        let bh = s(28.0);
-        let by = band_y + band_h - bh - s(10.0);
-        let bx = pad + s(12.0);
+        let bw = s(56.0);
+        let bh = s(24.0);
+        let by = band_y + band_h - bh - s(8.0);
+        let bx = pad + s(10.0);
         items.push(HitItem {
             name: "pause",
             rect: BoxF {
@@ -1590,7 +1590,7 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
         items.push(HitItem {
             name: "stop_preview",
             rect: BoxF {
-                x: bx + bw + s(8.0),
+                x: bx + bw + s(6.0),
                 y: by,
                 w: bw,
                 h: bh,
@@ -1599,21 +1599,21 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
         });
     }
 
-    let summary_y = header_h + s(2.0);
-    let list_top = summary_y + s(24.0);
-    let list_bottom = band_y - s(12.0);
+    let summary_y = header_h + s(1.0);
+    let list_top = summary_y + s(19.0);
+    let list_bottom = band_y - s(8.0);
     let list_box = BoxF {
         x: pad,
         y: list_top,
         w: right - pad,
         h: (list_bottom - list_top).max(s(80.0)),
     };
-    let row_h = s(37.0);
-    let visible = (((list_box.h - s(10.0)) / row_h).floor() as usize).clamp(1, VISIBLE_ROWS + 2);
+    let row_h = s(30.0);
+    let visible = (((list_box.h - s(8.0)) / row_h).floor() as usize).clamp(1, VISIBLE_ROWS + 2);
 
     let mut plays = Vec::new();
     if preview.is_none() {
-        let y0 = list_box.y + s(5.0);
+        let y0 = list_box.y + s(4.0);
         for (offset, row) in state
             .rows
             .iter()
@@ -1625,14 +1625,14 @@ fn compute_rec_layout(state: &RecState) -> RecLayout {
                 continue;
             }
             let ry = y0 + offset as f32 * row_h;
-            let play_w = s(44.0);
-            let play_h = s(22.0);
-            let mut play_right = list_box.x + list_box.w - s(12.0);
+            let play_w = s(36.0);
+            let play_h = s(19.0);
+            let mut play_right = list_box.x + list_box.w - s(10.0);
             if state.rows.len() > visible {
-                play_right -= s(6.0);
+                play_right -= s(5.0);
             }
             if row.mic {
-                play_right -= s(48.0) + s(6.0);
+                play_right -= s(40.0) + s(5.0);
             }
             let rect = BoxF {
                 x: play_right - play_w,
@@ -1698,7 +1698,7 @@ fn rec_hit_row(layout: &RecLayout, scroll: usize, x: f32, y: f32) -> (&'static s
             return ("play", idx);
         }
     }
-    let cb_right = layout.list_box.x + scale(42.0, layout.dpi);
+    let cb_right = layout.list_box.x + scale(35.0, layout.dpi);
     if x < cb_right {
         ("checkbox", idx)
     } else {
@@ -1719,14 +1719,14 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
     canvas.paint_top_sheen(dpi);
 
     // Frameless custom header bar
-    canvas.draw_bean_badge(pad, s(15.0), s(24.0), if state.bridging { "run" } else { "idle" });
+    canvas.draw_bean_badge(pad, s(11.0), s(20.0), if state.bridging { "run" } else { "idle" });
     canvas.draw_text_line(
         "豆里的录音",
-        pad + s(32.0),
-        s(14.0),
-        s(130.0),
-        s(26.0),
-        s(16.0),
+        pad + s(27.0),
+        s(10.0),
+        s(110.0),
+        s(22.0),
+        s(13.5),
         true,
         COL_TEXT_PRIMARY,
         TextAlign::Left,
@@ -1743,8 +1743,8 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         pad,
         layout.summary_y,
         layout.width as f32 - pad * 2.0,
-        s(20.0),
-        s(12.0),
+        s(16.0),
+        s(10.5),
         false,
         summary_color,
         TextAlign::Left,
@@ -1752,8 +1752,8 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
 
     // Recessed frosted list surface with subtle etched edge
     let lb = layout.list_box;
-    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), Rgba::new(0, 0, 0, 0.24));
-    canvas.stroke_round_rect(lb.x, lb.y, lb.w, lb.h, s(14.0), s(1.0).max(1.0), COL_CARD_RIM);
+    canvas.fill_round_rect(lb.x, lb.y, lb.w, lb.h, s(11.0), Rgba::new(0, 0, 0, 0.24));
+    canvas.stroke_round_rect(lb.x, lb.y, lb.w, lb.h, s(11.0), s(1.0).max(1.0), COL_CARD_RIM);
 
     let shown: Vec<&RecordingRow> = state
         .rows
@@ -1776,16 +1776,16 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
             lb.y,
             lb.w,
             lb.h,
-            s(12.5),
+            s(11.0),
             false,
             COL_TEXT_MUTED,
             TextAlign::Center,
         );
     } else {
-        let y0 = lb.y + s(5.0);
-        let cb_size = s(16.0);
+        let y0 = lb.y + s(4.0);
+        let cb_size = s(13.5);
         let has_scroll = state.rows.len() > layout.visible;
-        let right_edge = lb.x + lb.w - s(if has_scroll { 16.0 } else { 12.0 });
+        let right_edge = lb.x + lb.w - s(if has_scroll { 14.0 } else { 10.0 });
 
         for (offset, row) in shown.iter().enumerate() {
             let abs_idx = state.scroll + offset;
@@ -1795,63 +1795,63 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
 
             if playing {
                 canvas.fill_round_rect(
-                    lb.x + s(6.0),
-                    ry + s(2.0),
-                    lb.w - s(if has_scroll { 16.0 } else { 12.0 }),
-                    layout.row_h - s(4.0),
-                    s(8.0),
+                    lb.x + s(5.0),
+                    ry + s(1.5),
+                    lb.w - s(if has_scroll { 14.0 } else { 10.0 }),
+                    layout.row_h - s(3.0),
+                    s(7.0),
                     Rgba::hex(COL_ACCENT, 0.18),
                 );
                 canvas.fill_round_rect(
-                    lb.x + s(8.0),
-                    ry + s(9.0),
-                    s(3.0),
-                    layout.row_h - s(18.0),
-                    s(1.5),
+                    lb.x + s(7.0),
+                    ry + s(7.0),
+                    s(2.5),
+                    layout.row_h - s(14.0),
+                    s(1.25),
                     Rgba::hex(COL_ACCENT, 1.0),
                 );
             } else if hovered {
                 canvas.fill_round_rect(
-                    lb.x + s(6.0),
-                    ry + s(2.0),
-                    lb.w - s(if has_scroll { 16.0 } else { 12.0 }),
-                    layout.row_h - s(4.0),
-                    s(8.0),
+                    lb.x + s(5.0),
+                    ry + s(1.5),
+                    lb.w - s(if has_scroll { 14.0 } else { 10.0 }),
+                    layout.row_h - s(3.0),
+                    s(7.0),
                     Rgba::white(0.07),
                 );
             }
 
             // Checkbox
-            let cbx = lb.x + s(15.0);
+            let cbx = lb.x + s(12.0);
             let cby = ry + (layout.row_h - cb_size) * 0.5;
             if row.open {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.08));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), Rgba::white(0.08));
             } else if state.checked.contains(&row.file_id) {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::hex(COL_ACCENT, 0.96));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), Rgba::hex(COL_ACCENT, 0.96));
                 canvas.draw_checkmark(cbx, cby, cb_size, Rgba::white(0.98));
             } else {
-                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(5.0), Rgba::white(0.07));
+                canvas.fill_round_rect(cbx, cby, cb_size, cb_size, s(4.0), Rgba::white(0.07));
                 canvas.stroke_round_rect(
                     cbx,
                     cby,
                     cb_size,
                     cb_size,
-                    s(5.0),
-                    s(1.15).max(1.0),
+                    s(4.0),
+                    s(1.1).max(1.0),
                     Rgba::white(0.32),
                 );
             }
 
             // Timestamp & duration
-            let text_x = lb.x + s(42.0);
-            let when_w = s(108.0);
+            let text_x = lb.x + s(34.0);
+            let when_w = s(88.0);
             canvas.draw_text_line(
                 &row.when,
                 text_x,
                 ry,
                 when_w,
                 layout.row_h,
-                s(12.5),
+                s(11.0),
                 false,
                 if row.open { COL_TEXT_MUTED } else { COL_TEXT_PRIMARY },
                 TextAlign::Left,
@@ -1860,9 +1860,9 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                 &row.length,
                 text_x + when_w + s(4.0),
                 ry,
-                s(76.0),
+                s(60.0),
                 layout.row_h,
-                s(12.0),
+                s(10.5),
                 false,
                 COL_TEXT_SECONDARY,
                 TextAlign::Left,
@@ -1878,14 +1878,14 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                 } else {
                     COL_BTN
                 };
-                canvas.fill_round_rect(pbox.x, pbox.y, pbox.w, pbox.h, s(7.0), fill);
+                canvas.fill_round_rect(pbox.x, pbox.y, pbox.w, pbox.h, s(6.0), fill);
                 canvas.draw_text_line(
                     "播放",
                     pbox.x,
                     pbox.y,
                     pbox.w,
                     pbox.h,
-                    s(11.0),
+                    s(9.5),
                     false,
                     if *penabled {
                         COL_TEXT_PRIMARY
@@ -1898,8 +1898,8 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
 
             // Status pills (soft glowing emerald / amber)
             if row.mic || row.open {
-                let tag_w = s(if row.mic { 46.0 } else { 48.0 });
-                let tag_h = s(20.0);
+                let tag_w = s(if row.mic { 38.0 } else { 40.0 });
+                let tag_h = s(17.0);
                 let tag_x = right_edge - tag_w;
                 let tag_y = ry + (layout.row_h - tag_h) * 0.5;
                 let (bg, text_col, label) = if row.mic {
@@ -1914,7 +1914,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                     tag_y,
                     tag_w,
                     tag_h,
-                    s(10.5),
+                    s(9.0),
                     true,
                     text_col,
                     TextAlign::Center,
@@ -1924,16 +1924,16 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
 
         // Slim frosted scrollbar thumb
         if has_scroll {
-            let track_h = lb.h - s(14.0);
-            let thumb_h = (track_h * layout.visible as f32 / state.rows.len() as f32).max(s(24.0));
+            let track_h = lb.h - s(12.0);
+            let thumb_h = (track_h * layout.visible as f32 / state.rows.len() as f32).max(s(20.0));
             let span = (state.rows.len() - layout.visible).max(1) as f32;
-            let thumb_y = lb.y + s(7.0) + (track_h - thumb_h) * state.scroll as f32 / span;
+            let thumb_y = lb.y + s(6.0) + (track_h - thumb_h) * state.scroll as f32 / span;
             canvas.fill_round_rect(
-                lb.x + lb.w - s(7.0),
+                lb.x + lb.w - s(6.0),
                 thumb_y,
-                s(3.5),
+                s(3.0),
                 thumb_h,
-                s(1.75),
+                s(1.5),
                 Rgba::white(0.32),
             );
         }
@@ -1942,12 +1942,12 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
     // Preview deck or hint strip
     let pb = layout.preview_box;
     if let Some(snap) = preview {
-        canvas.fill_round_rect(pb.x, pb.y, pb.w, pb.h, s(12.0), COL_CARD);
+        canvas.fill_round_rect(pb.x, pb.y, pb.w, pb.h, s(10.0), COL_CARD);
 
-        let bar_x = pb.x + s(12.0);
-        let bar_y = pb.y + s(12.0);
-        let bar_w = pb.w - s(24.0);
-        let bar_h = s(6.0);
+        let bar_x = pb.x + s(10.0);
+        let bar_y = pb.y + s(10.0);
+        let bar_w = pb.w - s(20.0);
+        let bar_h = s(5.0);
         canvas.fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, Rgba::white(0.14));
         let fill_w = (bar_w * snap.transfer.clamp(0.0, 1.0) as f32).round();
         if fill_w > 0.0 {
@@ -1962,23 +1962,23 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         }
         if snap.duration_ms > 0 {
             let frac = (snap.played_ms as f32 / snap.duration_ms as f32).clamp(0.0, 1.0);
-            let mark_x = bar_x + (bar_w - s(2.5)) * frac;
+            let mark_x = bar_x + (bar_w - s(2.0)) * frac;
             canvas.fill_round_rect(
                 mark_x,
                 bar_y - s(1.5),
-                s(2.5),
+                s(2.0),
                 bar_h + s(3.0),
-                s(1.25),
+                s(1.0),
                 Rgba::white(1.0),
             );
         }
         canvas.draw_text_line(
             &preview_status(snap),
             bar_x,
-            bar_y + bar_h + s(7.0),
+            bar_y + bar_h + s(5.0),
             bar_w,
-            s(17.0),
-            s(12.0),
+            s(15.0),
+            s(10.5),
             false,
             COL_TEXT_PRIMARY,
             TextAlign::Left,
@@ -1986,10 +1986,10 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         canvas.draw_text_line(
             preview_pace(),
             bar_x,
-            bar_y + bar_h + s(25.0),
+            bar_y + bar_h + s(21.0),
             bar_w,
-            s(15.0),
-            s(10.5),
+            s(13.0),
+            s(9.5),
             false,
             COL_TEXT_MUTED,
             TextAlign::Left,
@@ -2006,15 +2006,15 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         } else {
             COL_TEXT_MUTED
         };
-        let lines = wrap_text_px(&note, s(11.5), false, pb.w);
+        let lines = wrap_text_px(&note, s(10.0), false, pb.w);
         let max_lines: Vec<String> = lines.into_iter().take(3).collect();
         canvas.draw_wrapped_lines(
             &max_lines,
             pb.x,
-            pb.y + s(3.0),
+            pb.y + s(2.0),
             pb.w,
-            s(16.5),
-            s(11.5),
+            s(14.0),
+            s(10.0),
             false,
             note_col,
         );
@@ -2024,7 +2024,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
     for (idx, item) in layout.items.iter().enumerate() {
         let active = item.enabled && state.hover_item == idx as i32;
         let down = active && state.pressed_item == idx as i32;
-        let r = s(10.0);
+        let r = s(7.5);
         match item.name {
             "close" => {
                 if active {
@@ -2038,20 +2038,20 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
-                        s(8.0),
+                        s(6.5),
                         fill,
                     );
                 }
                 let cx = item.rect.x + item.rect.w * 0.5;
                 let cy = item.rect.y + item.rect.h * 0.5;
-                let d = s(4.5);
+                let d = s(3.8);
                 let col = if active {
                     COL_TEXT_PRIMARY
                 } else {
                     COL_TEXT_SECONDARY
                 };
-                canvas.draw_line(cx - d, cy - d, cx + d, cy + d, s(1.4).max(1.2), col);
-                canvas.draw_line(cx + d, cy - d, cx - d, cy + d, s(1.4).max(1.2), col);
+                canvas.draw_line(cx - d, cy - d, cx + d, cy + d, s(1.3).max(1.1), col);
+                canvas.draw_line(cx + d, cy - d, cx - d, cy + d, s(1.3).max(1.1), col);
             }
             "minimize" => {
                 if active {
@@ -2060,19 +2060,19 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
-                        s(8.0),
+                        s(6.5),
                         if down { COL_BTN_PRESS } else { COL_BTN_HOVER },
                     );
                 }
                 let cx = item.rect.x + item.rect.w * 0.5;
                 let cy = item.rect.y + item.rect.h * 0.5;
-                let d = s(5.0);
+                let d = s(4.2);
                 let col = if active {
                     COL_TEXT_PRIMARY
                 } else {
                     COL_TEXT_SECONDARY
                 };
-                canvas.draw_line(cx - d, cy, cx + d, cy, s(1.4).max(1.2), col);
+                canvas.draw_line(cx - d, cy, cx + d, cy, s(1.3).max(1.1), col);
             }
             "delete_all" => {
                 // Refined translucent ruby-glass destructive pill (vivid crimson on hover)
@@ -2100,7 +2100,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
-                        s(12.5),
+                        s(11.0),
                         true,
                         txt,
                         TextAlign::Center,
@@ -2120,7 +2120,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                         item.rect.y,
                         item.rect.w,
                         item.rect.h,
-                        s(12.5),
+                        s(11.0),
                         true,
                         COL_TEXT_DISABLED,
                         TextAlign::Center,
@@ -2190,7 +2190,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                     item.rect.y,
                     item.rect.w,
                     item.rect.h,
-                    s(12.0),
+                    s(10.5),
                     item.enabled,
                     if item.enabled {
                         COL_TEXT_PRIMARY
@@ -2235,7 +2235,7 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
                     item.rect.y,
                     item.rect.w,
                     item.rect.h,
-                    s(12.0),
+                    s(10.5),
                     false,
                     if item.enabled {
                         COL_TEXT_PRIMARY
@@ -2834,8 +2834,8 @@ fn paint_toast_surface() {
             if let Some(surf) = slot.borrow_mut().as_mut() {
                 let _ = surf.paint(|canvas| {
                     let s = |v: f32| scale(v, dpi);
-                    let pad = s(14.0);
-                    let badge = s(28.0);
+                    let pad = s(11.0);
+                    let badge = s(22.0);
                     canvas.paint_top_sheen(dpi);
                     canvas.draw_bean_badge(
                         pad,
@@ -2843,11 +2843,11 @@ fn paint_toast_surface() {
                         badge,
                         &notice.tone,
                     );
-                    let text_x = pad + badge + s(11.0);
+                    let text_x = pad + badge + s(9.0);
                     let text_w = width as f32 - text_x - pad;
-                    let title_h = s(18.0);
-                    let body_h = body_lines.len() as f32 * s(16.5);
-                    let total_h = title_h + if body_h > 0.0 { s(3.0) + body_h } else { 0.0 };
+                    let title_h = s(15.0);
+                    let body_h = body_lines.len() as f32 * s(14.0);
+                    let total_h = title_h + if body_h > 0.0 { s(2.0) + body_h } else { 0.0 };
                     let top = (height as f32 - total_h) * 0.5;
                     canvas.draw_text_line(
                         &notice.title,
@@ -2855,7 +2855,7 @@ fn paint_toast_surface() {
                         top,
                         text_w,
                         title_h,
-                        s(13.0),
+                        s(11.5),
                         true,
                         COL_TEXT_PRIMARY,
                         TextAlign::Left,
@@ -2864,10 +2864,10 @@ fn paint_toast_surface() {
                         canvas.draw_wrapped_lines(
                             &body_lines,
                             text_x,
-                            top + title_h + s(3.0),
+                            top + title_h + s(2.0),
                             text_w,
-                            s(16.5),
-                            s(11.5),
+                            s(14.0),
+                            s(10.0),
                             false,
                             COL_TEXT_SECONDARY,
                         );
@@ -2887,22 +2887,22 @@ pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
     let (cx, cy) = anchor_center(anchor);
     let (work, dpi) = monitor_at(cx, cy);
     let s = |v: f32| scale(v, dpi);
-    let pad = s(14.0);
-    let badge = s(28.0);
-    let text_x = pad + badge + s(11.0);
-    let width = scale_i(312.0, dpi);
-    let max_text_w = (width as f32 - text_x - pad).max(s(120.0));
+    let pad = s(11.0);
+    let badge = s(22.0);
+    let text_x = pad + badge + s(9.0);
+    let width = scale_i(258.0, dpi);
+    let max_text_w = (width as f32 - text_x - pad).max(s(110.0));
     let body_lines = if notice.body.is_empty() {
         Vec::new()
     } else {
-        wrap_text_px(&notice.body, s(11.5), false, max_text_w)
+        wrap_text_px(&notice.body, s(10.0), false, max_text_w)
     };
-    let title_h = s(18.0);
-    let body_h = body_lines.len() as f32 * s(16.5);
-    let text_h = title_h + if body_h > 0.0 { s(3.0) + body_h } else { 0.0 };
+    let title_h = s(15.0);
+    let body_h = body_lines.len() as f32 * s(14.0);
+    let text_h = title_h + if body_h > 0.0 { s(2.0) + body_h } else { 0.0 };
     let height = (pad * 2.0 + text_h.max(badge)).ceil() as i32;
-    let margin = scale_i(12.0, dpi);
-    let shadow_pad = scale_i(20.0, dpi);
+    let margin = scale_i(10.0, dpi);
+    let shadow_pad = scale_i(16.0, dpi);
     let radius = s(TOAST_RADIUS_DIP);
 
     TOAST_STATE.lock().unwrap().replace(ToastState {
