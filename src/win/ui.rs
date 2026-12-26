@@ -1263,6 +1263,7 @@ unsafe extern "system" fn panel_proc(
                 .map(|p| p.preview_only)
                 .unwrap_or(false);
             if !preview_only && (wparam.0 as u32 & 0xFFFF) == WA_INACTIVE && panel_can_dismiss() {
+                crate::win::tray::ignore_tray_clicks();
                 close_panel();
             }
             LRESULT(0)
@@ -3016,8 +3017,9 @@ unsafe extern "system" fn toast_proc(
 pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
     enable_dpi_awareness();
     let (work, dpi) = monitor_at(200, 200);
+    let force_long = matches!(mode, "panel-long" | "both-long");
     let real_mic = crate::win::mic::default_recording_name();
-    let sample_mic = if real_mic.contains("读不到") {
+    let sample_mic = if force_long || real_mic.contains("读不到") {
         "麦克风阵列 (3- 适用于数字麦克风的英特尔® 智音技术)".to_string()
     } else {
         real_mic
@@ -3043,9 +3045,13 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
         return 0;
     }
 
-    let show_panel_win = matches!(mode, "panel" | "both");
-    let show_rec_win = matches!(mode, "recordings" | "recordings-preview" | "both");
+    let show_panel_win = matches!(mode, "panel" | "panel-long" | "both" | "both-long");
+    let show_rec_win = matches!(
+        mode,
+        "recordings" | "recordings-preview" | "recordings-bridging" | "both" | "both-long"
+    );
     let with_preview = mode == "recordings-preview";
+    let rec_bridging = mode == "recordings-bridging";
     let mut hwnds = Vec::new();
 
     if show_panel_win {
@@ -3175,14 +3181,18 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
         } else {
             None
         };
-        let summary = crate::tray_model::total_label(&rows);
+        let summary = if rec_bridging {
+            "桥接中：先停止桥接再整理或试听。".to_string()
+        } else {
+            crate::tray_model::total_label(&rows)
+        };
         let state = RecState {
             owner: None,
             rows,
             status: String::new(),
             summary,
             checked,
-            bridging: false,
+            bridging: rec_bridging,
             busy: false,
             listed: true,
             preview,
