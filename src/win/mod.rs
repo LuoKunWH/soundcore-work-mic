@@ -2,7 +2,10 @@
 
 pub mod audio;
 pub mod ble;
+pub mod bridge_worker;
 pub mod glass;
+pub mod host;
+pub mod ipc;
 pub mod live;
 pub mod mic;
 pub mod tray;

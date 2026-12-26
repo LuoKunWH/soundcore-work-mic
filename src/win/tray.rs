@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
 const WM_DONE: u32 = WM_APP + 3;
-const WM_RECORDINGS: u32 = WM_APP + 4;
+pub const WM_RECORDINGS: u32 = WM_APP + 4;
 const TRAY_CLICK_GUARD: Duration = Duration::from_millis(400);
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -70,9 +70,70 @@ pub struct TrayHandle {
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     preview_worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     hwnd: isize,
+    host_hwnd: isize,
 }
 
 impl TrayHandle {
+    /// Lightweight recordings-only controller for the `--ui-recordings` child process.
+    pub fn new_for_recordings(host_hwnd: isize, bridging: bool) -> Arc<Mutex<Self>> {
+        let store = Arc::new(RecordingStore::new(crate::win::ipc::root().join(FILE_NAME)));
+        Arc::new(Mutex::new(Self {
+            state: if bridging { "running".into() } else { "idle".into() },
+            notice: None,
+            default_mic: String::new(),
+            mic: String::new(),
+            mic_options: None,
+            store,
+            rec_result: None,
+            rec_status: String::new(),
+            rec_busy: false,
+            system_mic: String::new(),
+            run_started: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            previewing: Arc::new(AtomicBool::new(false)),
+            preview_ctrl: Arc::new(Mutex::new(None)),
+            worker: Arc::new(Mutex::new(None)),
+            preview_worker: Arc::new(Mutex::new(None)),
+            hwnd: 0,
+            host_hwnd,
+        }))
+    }
+
+    pub fn set_rec_hwnd(&mut self, hwnd: isize) {
+        self.hwnd = hwnd;
+    }
+
+    pub fn set_bridging(&mut self, bridging: bool) {
+        self.state = if bridging { "running".into() } else { "idle".into() };
+    }
+
+    pub fn handle_recordings_msg(&mut self, done: bool) {
+        if done {
+            self.recordings_finished();
+        } else {
+            let live = REC_LIVE.lock().unwrap().clone();
+            if !live.is_empty() {
+                self.rec_status = live;
+            }
+            crate::win::ui::notify_recordings_changed();
+        }
+    }
+
+    pub fn wait_preview_exit(&mut self) {
+        self.preview_cancel();
+        let slot = self.preview_worker.clone();
+        Self::join_worker(&slot, Duration::from_secs(4));
+    }
+
+    fn notify_host_busy(&self, state: &str) {
+        if self.host_hwnd != 0 {
+            let _ = crate::win::ipc::send_ipc(
+                HWND(self.host_hwnd as *mut _),
+                crate::win::ipc::IPC_REC_BUSY,
+                state,
+            );
+        }
+    }
     pub fn panel_model(&mut self) -> PanelModel {
         self.read_mics();
         self.panel_model_cached()
@@ -274,6 +335,7 @@ impl TrayHandle {
             return;
         }
         self.rec_busy = true;
+        self.notify_host_busy("1");
         REC_ASKED.store(file_ids.len() as u32, Ordering::SeqCst);
         self.rec_status = "正在连接录音豆…".into();
         let hwnd = self.hwnd;
@@ -309,6 +371,7 @@ impl TrayHandle {
     fn recordings_finished(&mut self) {
         let result = REC_DONE.lock().unwrap().take().flatten();
         self.rec_busy = false;
+        self.notify_host_busy(if self.previewing() { "preview" } else { "0" });
         let asked = REC_ASKED.swap(0, Ordering::SeqCst) as usize;
         match result {
             None => {
@@ -358,6 +421,7 @@ impl TrayHandle {
             return;
         }
         self.previewing.store(true, Ordering::SeqCst);
+        self.notify_host_busy("preview");
         self.rec_status.clear();
         let control = Arc::new(PreviewControl::new(file_id, duration_ms).with_change(|| {
             crate::win::ui::notify_preview_progress();
@@ -365,6 +429,7 @@ impl TrayHandle {
         *self.preview_ctrl.lock().unwrap() = Some(control.clone());
         let previewing = self.previewing.clone();
         let preview_ctrl = self.preview_ctrl.clone();
+        let host_hwnd = self.host_hwnd;
         let worker = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -374,6 +439,13 @@ impl TrayHandle {
             control.deactivate();
             *preview_ctrl.lock().unwrap() = None;
             previewing.store(false, Ordering::SeqCst);
+            if host_hwnd != 0 {
+                let _ = crate::win::ipc::send_ipc(
+                    HWND(host_hwnd as *mut _),
+                    crate::win::ipc::IPC_REC_BUSY,
+                    "0",
+                );
+            }
             crate::win::ui::notify_preview_finished(outcome.reason, outcome.detail);
         });
         *self.preview_worker.lock().unwrap() = Some(worker);
@@ -539,6 +611,7 @@ pub fn run() -> i32 {
             worker: Arc::new(Mutex::new(None)),
             preview_worker: Arc::new(Mutex::new(None)),
             hwnd: hwnd.0 as isize,
+            host_hwnd: 0,
         }));
         handle.lock().unwrap().read_mics();
         *APP.lock().unwrap() = Some(handle);
