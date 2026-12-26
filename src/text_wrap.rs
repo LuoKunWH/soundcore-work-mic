@@ -28,6 +28,47 @@ where
     result
 }
 
+/// Wrap multi-sentence Chinese/mixed copy so each sentence ending in `。` starts on its own line
+/// instead of gluing the start of the next sentence onto the previous line. If a single sentence
+/// still exceeds `max_width`, it wraps at natural clause boundaries (such as `，`).
+pub fn wrap_sentences<F>(text: &str, max_width: f32, mut measure: F) -> Vec<String>
+where
+    F: FnMut(&str) -> f32,
+{
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let max_width = max_width.max(1.0);
+    let mut sentences = Vec::new();
+    for raw_para in trimmed.split('\n') {
+        let mut current = String::new();
+        for ch in raw_para.trim().chars() {
+            current.push(ch);
+            if ch == '。' {
+                let s = current.trim();
+                if !s.is_empty() {
+                    sentences.push(s.to_string());
+                }
+                current.clear();
+            }
+        }
+        let tail = current.trim();
+        if !tail.is_empty() {
+            sentences.push(tail.to_string());
+        }
+    }
+    let mut result = Vec::new();
+    for sentence in sentences {
+        if measure(&sentence) <= max_width {
+            result.push(sentence);
+        } else {
+            wrap_paragraph(&sentence, max_width, &mut measure, &mut result);
+        }
+    }
+    result
+}
+
 fn wrap_paragraph<F>(para: &str, max_width: f32, measure: &mut F, out: &mut Vec<String>)
 where
     F: FnMut(&str) -> f32,

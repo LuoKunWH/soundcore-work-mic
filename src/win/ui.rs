@@ -17,7 +17,7 @@ use crate::tray_model::{
 use crate::version;
 use crate::win::glass::{
     enable_dpi_awareness, measure_text_px, monitor_at, scale, scale_i, shade_rgb, window_dpi,
-    wrap_text_px, D2dCanvas, GlassSurface, Rgba, TextAlign,
+    wrap_sentences_px, wrap_text_px, D2dCanvas, GlassSurface, Rgba, TextAlign,
 };
 use crate::win::tray::TrayHandle;
 use std::cell::RefCell;
@@ -67,9 +67,9 @@ const TIMER_TOAST_LIFE: usize = 1;
 
 // Smooth / VisionOS obsidian-glass palette: rich depth, luminous edges, crisp contrast.
 const COL_TEXT_PRIMARY: Rgba = Rgba::hex(0xF8F9FC, 1.0);
-const COL_TEXT_SECONDARY: Rgba = Rgba::white(0.72);
-const COL_TEXT_MUTED: Rgba = Rgba::white(0.48);
-const COL_TEXT_DISABLED: Rgba = Rgba::white(0.28);
+const COL_TEXT_SECONDARY: Rgba = Rgba::white(0.76);
+const COL_TEXT_MUTED: Rgba = Rgba::white(0.58);
+const COL_TEXT_DISABLED: Rgba = Rgba::white(0.32);
 
 const COL_CARD: Rgba = Rgba::white(0.058);
 const COL_CARD_RIM: Rgba = Rgba::white(0.085);
@@ -2007,8 +2007,8 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
         } else {
             COL_TEXT_MUTED
         };
-        let lines = wrap_text_px(&note, s(10.0), false, pb.w);
-        let max_lines: Vec<String> = lines.into_iter().take(3).collect();
+        let lines = wrap_sentences_px(&note, s(10.0), false, pb.w);
+        let max_lines: Vec<String> = lines.into_iter().take(4).collect();
         canvas.draw_wrapped_lines(
             &max_lines,
             pb.x,

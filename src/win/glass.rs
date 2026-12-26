@@ -7,7 +7,7 @@
 
 #![cfg(windows)]
 
-use crate::text_wrap::wrap_text;
+use crate::text_wrap::{wrap_sentences, wrap_text};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::{implement, h, w, Error, GUID, HSTRING, Interface, PCWSTR, Result};
@@ -33,10 +33,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1Saturation, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1CreateFactory, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -200,8 +200,73 @@ pub enum TextAlign {
 }
 
 // ============================================================================
-// Minimal Saturation Effect for Windows.UI.Composition HostBackdropBrush
+// Minimal Gaussian Blur + Saturation Effects for Windows.UI.Composition Backdrop
 // ============================================================================
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlurEffect {
+    standard_deviation: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl GaussianBlurEffect {
+    fn new(source: IGraphicsEffectSource, standard_deviation: f32) -> IGraphicsEffect {
+        Self {
+            standard_deviation,
+            source,
+        }
+        .into()
+    }
+}
+
+impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::new())
+    }
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _: &PCWSTR,
+        _: *mut u32,
+        _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(3)
+    }
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        match index {
+            // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
+            0 => PropertyValue::CreateSingle(self.standard_deviation)?.cast(),
+            // D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION = Balanced (1)
+            1 => PropertyValue::CreateUInt32(1)?.cast(),
+            // D2D1_GAUSSIANBLUR_PROP_BORDER_MODE = Hard (1) to avoid edge dark halos
+            2 => PropertyValue::CreateUInt32(1)?.cast(),
+            _ => Err(E_INVALIDARG.into()),
+        }
+    }
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
 
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct SaturationEffect {
@@ -488,6 +553,10 @@ pub fn wrap_text_px(text: &str, px: f32, bold: bool, max_width: f32) -> Vec<Stri
     wrap_text(text, max_width, |s| measure_text_px(s, px, bold))
 }
 
+pub fn wrap_sentences_px(text: &str, px: f32, bold: bool, max_width: f32) -> Vec<String> {
+    wrap_sentences(text, max_width, |s| measure_text_px(s, px, bold))
+}
+
 // ============================================================================
 // Composition Glass Surface (HostBackdrop + Saturation + Rounded Clip + Rim + Shadow)
 // ============================================================================
@@ -588,7 +657,8 @@ impl GlassSurface {
         body.SetClip(&c.CreateGeometricClipWithGeometry(&clip_geo)?)?;
 
         // 2a. Blurred + color-vibrant desktop backdrop:
-        // - When Windows Transparency Effects are ON: live GPU HostBackdropBrush + Saturation(1.85)
+        // - When Windows Transparency Effects are ON: live GPU HostBackdropBrush ->
+        //   GaussianBlur(20.0, Balanced, Hard) -> Saturation(1.55)
         // - When Windows Transparency Effects are OFF: fast blurred + saturated live screen backdrop
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetSize(Vector2 {
@@ -600,15 +670,21 @@ impl GlassSurface {
         if system_transparency_enabled() {
             if let Ok(host_brush) = c.CreateHostBackdropBrush() {
                 let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                let fx = SaturationEffect::new(src.cast::<IGraphicsEffectSource>()?, 1.85);
-                if let Ok(factory) = c.CreateEffectFactory(&fx) {
-                    if let Ok(effect_brush) = factory.CreateBrush() {
-                        if effect_brush
-                            .SetSourceParameter(h!("behind"), &host_brush)
-                            .is_ok()
-                        {
-                            backdrop.SetBrush(&effect_brush)?;
-                            live_backdrop = true;
+                let src_iface: IGraphicsEffectSource = src.cast()?;
+                let blur = GaussianBlurEffect::new(src_iface.clone(), 20.0);
+                let blur_src: IGraphicsEffectSource = blur.cast()?;
+                let blur_sat = SaturationEffect::new(blur_src, 1.55);
+                for effect in [&blur_sat, &blur] {
+                    if let Ok(factory) = c.CreateEffectFactory(effect) {
+                        if let Ok(effect_brush) = factory.CreateBrush() {
+                            if effect_brush
+                                .SetSourceParameter(h!("behind"), &host_brush)
+                                .is_ok()
+                            {
+                                backdrop.SetBrush(&effect_brush)?;
+                                live_backdrop = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -625,8 +701,8 @@ impl GlassSurface {
             backdrop_brush = Some(sb);
         }
 
-        // 2b. Deep obsidian smoked-glass vertical tint: stays rich dark glass even over bright
-        // white apps while letting vibrant blurred colors glow right through.
+        // 2b. Frosted obsidian glass vertical tint (balanced ~56%-64% opacity so the real blurred
+        // desktop colors & shapes visibly glow through while keeping white text & controls crisp).
         let tint = c.CreateSpriteVisual()?;
         tint.SetSize(Vector2 {
             X: body_w as f32,
@@ -639,13 +715,13 @@ impl GlassSurface {
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 0.0,
-                Rgba::new(11, 13, 22, 0.76).ui(),
+                Rgba::new(14, 16, 24, 0.56).ui(),
             )?)?;
         tint_brush
             .ColorStops()?
             .Append(&c.CreateColorGradientStopWithOffsetAndColor(
                 1.0,
-                Rgba::new(7, 9, 16, 0.84).ui(),
+                Rgba::new(10, 12, 20, 0.64).ui(),
             )?)?;
         tint.SetBrush(&tint_brush)?;
 

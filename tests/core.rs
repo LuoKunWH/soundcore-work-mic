@@ -212,3 +212,32 @@ fn device_name_wraps_at_readable_boundaries() {
     // Fits on one line when width is generous.
     assert_eq!(wrap_text(cable, 400.0, measure), vec![cable]);
 }
+
+#[test]
+fn preview_hint_wraps_by_sentence_without_gluing_sentences() {
+    use soundcore_work_mic::text_wrap::wrap_sentences;
+    let hint = soundcore_work_mic::tray_model::preview_hint();
+    let measure = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { 6.0 } else { 10.0 })
+            .sum()
+    };
+
+    // Normal recordings window width (~320 DIP): each sentence occupies its own line.
+    let lines = wrap_sentences(hint, 320.0, measure);
+    assert_eq!(
+        lines,
+        vec![
+            "点一行或右边的「播放」试听。",
+            "蓝牙比较慢，一小时录音大约要十几分钟，短的会快很多。",
+            "从当前扬声器或耳机播放，不存成文件。",
+        ]
+    );
+
+    // Narrower width: sentence 2 breaks at commas rather than gluing onto sentence 1.
+    let narrow = wrap_sentences(hint, 200.0, measure);
+    assert_eq!(narrow[0], "点一行或右边的「播放」试听。");
+    assert!(narrow[1].starts_with("蓝牙比较慢，"));
+    assert!(narrow[1].ends_with('，'));
+    assert_eq!(narrow.last().map(String::as_str), Some("从当前扬声器或耳机播放，不存成文件。"));
+}
