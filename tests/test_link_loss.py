@@ -354,7 +354,7 @@ class LinkLossTests(unittest.IsolatedAsyncioTestCase):
 
 class LinkLossShapeTests(unittest.TestCase):
     def test_version_and_stall(self) -> None:
-        self.assertEqual(__version__, "0.3.4")
+        self.assertEqual(__version__, "0.4.0")
         self.assertEqual(LIVE_NOTIFY_STALL, 5.0)
 
     def test_clients_share_one_disconnect_callback(self) -> None:
