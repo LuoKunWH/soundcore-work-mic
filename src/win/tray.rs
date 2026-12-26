@@ -172,7 +172,8 @@ impl TrayHandle {
             }
         });
         *self.worker.lock().unwrap() = Some(worker);
-        refresh_tray();
+        ensure_icon_state(HWND(self.hwnd as *mut _), &self.state, false);
+        refresh_panel();
     }
 
     pub fn stop(&mut self) {
@@ -186,7 +187,8 @@ impl TrayHandle {
         self.stop.store(true, Ordering::SeqCst);
         self.state = "stopping".into();
         hide_toast();
-        refresh_tray();
+        ensure_icon_state(HWND(self.hwnd as *mut _), &self.state, false);
+        refresh_panel();
     }
 
     pub fn switch_mic(&mut self, target: &str) {
@@ -607,30 +609,33 @@ fn raise_peer_panel() {
     );
 }
 
-fn bind_icon(hwnd: HWND, data: &mut NOTIFYICONDATAW) {
-    let state = APP
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|app| app.lock().unwrap().state.clone())
-        .unwrap_or_else(|| "idle".into());
+fn bind_icon(hwnd: HWND, state: &str, data: &mut NOTIFYICONDATAW) {
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
     data.uID = 1;
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY;
-    data.hIcon = load_icon(&state);
-    let tip = tooltip(&state);
+    data.hIcon = load_icon(state);
+    let tip = tooltip(state);
     data.szTip = [0; 128];
     for (index, unit) in tip.encode_utf16().take(127).enumerate() {
         data.szTip[index] = unit;
     }
 }
 
+fn current_state() -> String {
+    APP.lock()
+        .unwrap()
+        .as_ref()
+        .map(|app| app.lock().unwrap().state.clone())
+        .unwrap_or_else(|| "idle".into())
+}
+
 fn add_icon(hwnd: HWND) {
+    let state = current_state();
     unsafe {
         let mut data = NOTIFYICONDATAW::default();
-        bind_icon(hwnd, &mut data);
+        bind_icon(hwnd, &state, &mut data);
         for attempt in 0..crate::tray_instance::ADD_ATTEMPTS {
             if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -647,9 +652,14 @@ fn add_icon(hwnd: HWND) {
 }
 
 fn ensure_icon(hwnd: HWND, force: bool) {
+    let state = current_state();
+    ensure_icon_state(hwnd, &state, force);
+}
+
+fn ensure_icon_state(hwnd: HWND, state: &str, force: bool) {
     unsafe {
         let mut data = NOTIFYICONDATAW::default();
-        bind_icon(hwnd, &mut data);
+        bind_icon(hwnd, state, &mut data);
         let modify_ok = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
         let visible = if force && modify_ok {
             Some(icon_rect(hwnd).is_some())
@@ -747,8 +757,11 @@ fn refresh_tray() {
     let Some(app) = APP.lock().unwrap().clone() else {
         return;
     };
-    let hwnd = app.lock().unwrap().hwnd;
-    ensure_icon(HWND(hwnd as *mut _), false);
+    let (hwnd, state) = {
+        let guard = app.lock().unwrap();
+        (guard.hwnd, guard.state.clone())
+    };
+    ensure_icon_state(HWND(hwnd as *mut _), &state, false);
     refresh_panel();
 }
 
