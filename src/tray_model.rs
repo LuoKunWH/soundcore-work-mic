@@ -2,7 +2,7 @@
 
 use crate::preview::PreviewSnapshot;
 use crate::protocol::Recording;
-use chrono::{Datelike, Local, TimeZone, Timelike};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TITLE: &str = "录音豆麦克风";
 pub const STEPS: [&str; 3] = ["连接", "按录音键", "传声"];
@@ -320,35 +320,74 @@ pub fn format_length(ms: u32) -> String {
     }
 }
 
+#[cfg(windows)]
+fn local_ymd_hm(unix_sec: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Windows FILETIME epoch is 1601-01-01 (11_644_473_600 seconds before 1970-01-01), in 100ns ticks.
+    let ticks = (unix_sec.checked_add(11_644_473_600)?).checked_mul(10_000_000)?;
+    if ticks < 0 {
+        return None;
+    }
+    let ft = FILETIME {
+        dwLowDateTime: (ticks as u64 & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: ((ticks as u64) >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some((
+        local.wYear as i32,
+        local.wMonth as u32,
+        local.wDay as u32,
+        local.wHour as u32,
+        local.wMinute as u32,
+    ))
+}
+
+#[cfg(not(windows))]
+fn local_ymd_hm(unix_sec: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    // Civil date from Unix days (Howard Hinnant algorithm, UTC fallback on non-Windows).
+    let days = unix_sec.div_euclid(86_400);
+    let secs = unix_sec.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    Some((year, m as u32, d as u32, secs / 3600, (secs % 3600) / 60))
+}
+
 pub fn format_start(file_id: u32, now: Option<i64>) -> String {
     if file_id < EARLIEST_START {
         return "时间未知".into();
     }
-    let Some(stamp) = Local.timestamp_opt(file_id as i64, 0).single() else {
+    let Some((sy, sm, sd, sh, smin)) = local_ymd_hm(file_id as i64) else {
         return "时间未知".into();
     };
-    let today = now
-        .and_then(|value| Local.timestamp_opt(value, 0).single())
-        .unwrap_or_else(Local::now);
-    if stamp.year() == today.year() && stamp.ordinal() == today.ordinal() {
-        format!("今天 {:02}:{:02}", stamp.hour(), stamp.minute())
-    } else if stamp.year() == today.year() {
-        format!(
-            "{:02}-{:02} {:02}:{:02}",
-            stamp.month(),
-            stamp.day(),
-            stamp.hour(),
-            stamp.minute()
-        )
+    let now_sec = now.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    });
+    let Some((ty, tm, td, _, _)) = local_ymd_hm(now_sec) else {
+        return format!("{sy:04}-{sm:02}-{sd:02} {sh:02}:{smin:02}");
+    };
+    if sy == ty && sm == tm && sd == td {
+        format!("今天 {sh:02}:{smin:02}")
+    } else if sy == ty {
+        format!("{sm:02}-{sd:02} {sh:02}:{smin:02}")
     } else {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            stamp.year(),
-            stamp.month(),
-            stamp.day(),
-            stamp.hour(),
-            stamp.minute()
-        )
+        format!("{sy:04}-{sm:02}-{sd:02} {sh:02}:{smin:02}")
     }
 }
 

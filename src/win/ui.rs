@@ -9,17 +9,23 @@ use crate::recordings_select::{
     can_manage, delete_all_ids, delete_selected_ids, key_scroll_rows, retain_selectable, scroll_by,
     select_all, select_mic, selected_rows, toggle_checked, wheel_rows, VISIBLE_ROWS,
 };
-use crate::tray_instance::PANEL_CLASS;
+use crate::tray_instance::{PANEL_CLASS, WM_RAISE};
 use crate::tray_model::{
-    delete_prompt, preview_hint, preview_outcome_text, preview_pace, preview_status, state_view,
-    tone_rgb, Notice, RecordingRow, STEPS, TITLE,
+    delete_prompt, format_elapsed, preview_hint, preview_outcome_text, preview_pace,
+    preview_status, state_view, tone_rgb, Notice, RecordingRow, STEPS, TITLE,
 };
 use crate::version;
 use crate::win::glass::{
     enable_dpi_awareness, measure_text_px, monitor_at, scale, scale_i, shade_rgb, window_dpi,
     wrap_sentences_px, wrap_text_px, D2dCanvas, GlassSurface, Rgba, TextAlign,
 };
-use crate::win::tray::TrayHandle;
+use crate::win::ipc::{
+    app_icons, clear_app_icon_cache, decode_copydata, log_line, notice_from_json, now_epoch_ms,
+    send_ipc, HostSnapshot, ENV_HOST_STATE, ENV_TOAST_JSON, IPC_HOST_SNAPSHOT, IPC_PANEL_CLOSING,
+    IPC_PANEL_CMD, IPC_PANEL_READY, IPC_REC_CLOSED, IPC_REC_READY, IPC_SYSTEM_MIC,
+    IPC_TOAST_CLOSED, IPC_TOAST_READY,
+};
+use crate::win::tray::{TrayHandle, WM_RECORDINGS};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -39,11 +45,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDYES, MA_ACTIVATE, MB_DEFBUTTON2, MB_ICONWARNING,
     MB_YESNO, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
-    WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_TIMER,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, ICON_BIG, ICON_SMALL,
+    WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP,
+    ICON_BIG, ICON_SMALL,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -63,6 +70,7 @@ const WM_PANEL_REFRESH: u32 = 0x8000 + 24;
 const WM_RECORDINGS_CHANGED: u32 = 0x8000 + 25;
 
 const TIMER_PANEL_TICK: usize = 1;
+const TIMER_ENABLE_DISMISS: usize = 2;
 const TIMER_TOAST_LIFE: usize = 1;
 
 // Smooth / VisionOS obsidian-glass palette: rich depth, luminous edges, crisp contrast.
@@ -728,6 +736,9 @@ fn draw_panel_canvas(
 
 struct PanelState {
     owner: Option<Arc<Mutex<TrayHandle>>>,
+    host_hwnd: isize,
+    snapshot: HostSnapshot,
+    system_mic: String,
     model: PanelModel,
     layout: PanelLayout,
     cmd: String,
@@ -781,6 +792,9 @@ impl PanelWindow {
 
         PANEL_STATE.lock().unwrap().replace(PanelState {
             owner: Some(owner),
+            host_hwnd: 0,
+            snapshot: HostSnapshot::default(),
+            system_mic: String::new(),
             model,
             layout: layout.clone(),
             cmd: String::new(),
@@ -955,18 +969,82 @@ fn paint_panel_surface() {
     }
 }
 
+fn build_child_panel_model(
+    snapshot: &HostSnapshot,
+    prev: &PanelModel,
+    system_mic: &mut String,
+    host_hwnd: isize,
+    poll_mics: bool,
+) -> PanelModel {
+    let (mut default_mic, mut mic, mut mic_options) = (
+        prev.default_mic.clone(),
+        prev.mic.clone(),
+        prev.mic_options,
+    );
+    if poll_mics || default_mic.is_empty() {
+        if let Some(mics) = crate::win::mic::read() {
+            default_mic = mics.default_name();
+            mic = mics.current().to_string();
+            let bean_ok = mics.bean().is_some();
+            let sys_ok = mics.system(system_mic).is_some();
+            mic_options = Some((bean_ok, sys_ok));
+            if mic == "system" && *system_mic != mics.default_id && !mics.default_id.is_empty() {
+                *system_mic = mics.default_id.clone();
+                if host_hwnd != 0 {
+                    let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_SYSTEM_MIC, system_mic);
+                }
+            }
+        } else {
+            default_mic = crate::win::mic::default_recording_name();
+            mic_options = None;
+        }
+    }
+    let elapsed = if snapshot.state == "running" {
+        snapshot
+            .run_started_ms
+            .map(|started| {
+                let secs = now_epoch_ms().saturating_sub(started) as f64 / 1000.0;
+                format_elapsed(secs)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    PanelModel {
+        state: snapshot.state.clone(),
+        notice: snapshot.notice.clone(),
+        elapsed,
+        mic,
+        mic_options,
+        default_mic,
+        auto_clean: snapshot.auto_clean,
+    }
+}
+
 fn sync_panel_model(hwnd: HWND, poll_mics: bool) {
     let mut need_redraw = false;
     let mut resize_to: Option<(i32, i32, i32, i32)> = None;
     {
         let mut guard = PANEL_STATE.lock().unwrap();
         if let Some(panel) = guard.as_mut() {
-            if let Some(owner) = panel.owner.as_ref() {
-                let next = if poll_mics {
+            let next = if let Some(owner) = panel.owner.as_ref() {
+                Some(if poll_mics {
                     owner.lock().unwrap().panel_model()
                 } else {
                     owner.lock().unwrap().panel_model_cached()
-                };
+                })
+            } else if panel.host_hwnd != 0 {
+                Some(build_child_panel_model(
+                    &panel.snapshot,
+                    &panel.model,
+                    &mut panel.system_mic,
+                    panel.host_hwnd,
+                    poll_mics,
+                ))
+            } else {
+                None
+            };
+            if let Some(next) = next {
                 if next != panel.model {
                     panel.model = next;
                     let new_layout = compute_panel_layout(&panel.model, panel.layout.dpi);
@@ -1002,21 +1080,52 @@ fn sync_panel_model(hwnd: HWND, poll_mics: bool) {
     }
 }
 
+fn switch_mic_local(target: &str, system_mic: &mut String, host_hwnd: isize) {
+    let Some(mics) = crate::win::mic::read() else {
+        return;
+    };
+    if mics.current() == "system" && !mics.default_id.is_empty() {
+        *system_mic = mics.default_id.clone();
+        if host_hwnd != 0 {
+            let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_SYSTEM_MIC, system_mic);
+        }
+    }
+    let desired = if target == "bean" {
+        mics.bean()
+    } else {
+        mics.system(system_mic)
+    };
+    let Some(endpoint) = desired else {
+        return;
+    };
+    let ok = if endpoint.id == mics.default_id {
+        true
+    } else {
+        crate::win::mic::set_default(&endpoint.id)
+    };
+    log_line(&format!("mic switch target={target} manual=true ok={ok}"));
+}
+
 fn activate_panel_item(hwnd: HWND, index: i32) {
     if index < 0 {
         return;
     }
-    let action: Option<(&'static str, Option<Arc<Mutex<TrayHandle>>>)> = {
+    let action: Option<(&'static str, Option<Arc<Mutex<TrayHandle>>>, isize, String)> = {
         let guard = PANEL_STATE.lock().unwrap();
         guard.as_ref().and_then(|panel| {
             let item = panel.layout.items.get(index as usize)?;
             if !item.enabled {
                 return None;
             }
-            Some((item.name, panel.owner.clone()))
+            Some((
+                item.name,
+                panel.owner.clone(),
+                panel.host_hwnd,
+                panel.snapshot.state.clone(),
+            ))
         })
     };
-    let Some((name, owner)) = action else {
+    let Some((name, owner, host_hwnd, snap_state)) = action else {
         return;
     };
     match name {
@@ -1028,30 +1137,66 @@ fn activate_panel_item(hwnd: HWND, index: i32) {
                 } else {
                     guard.stop();
                 }
+                drop(guard);
+                sync_panel_model(hwnd, true);
+            } else if host_hwnd != 0 {
+                let cmd = if snap_state == "idle" { "start" } else { "stop" };
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CMD, cmd);
             }
-            sync_panel_model(hwnd, true);
         }
         "mic_bean" => {
             if let Some(owner) = owner {
                 owner.lock().unwrap().switch_mic("bean");
+            } else if host_hwnd != 0 {
+                let mut sys = PANEL_STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.system_mic.clone())
+                    .unwrap_or_default();
+                switch_mic_local("bean", &mut sys, host_hwnd);
+                if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                    panel.system_mic = sys;
+                }
             }
             sync_panel_model(hwnd, true);
         }
         "mic_system" => {
             if let Some(owner) = owner {
                 owner.lock().unwrap().switch_mic("system");
+            } else if host_hwnd != 0 {
+                let mut sys = PANEL_STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.system_mic.clone())
+                    .unwrap_or_default();
+                switch_mic_local("system", &mut sys, host_hwnd);
+                if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                    panel.system_mic = sys;
+                }
             }
             sync_panel_model(hwnd, true);
         }
         "clean_on" => {
             if let Some(owner) = owner {
                 owner.lock().unwrap().set_auto_clean(true);
+            } else if host_hwnd != 0 {
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CMD, "auto_clean:1");
+                if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                    panel.snapshot.auto_clean = true;
+                }
             }
             sync_panel_model(hwnd, false);
         }
         "clean_off" => {
             if let Some(owner) = owner {
                 owner.lock().unwrap().set_auto_clean(false);
+            } else if host_hwnd != 0 {
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CMD, "auto_clean:0");
+                if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                    panel.snapshot.auto_clean = false;
+                }
             }
             sync_panel_model(hwnd, false);
         }
@@ -1061,6 +1206,9 @@ fn activate_panel_item(hwnd: HWND, index: i32) {
                     return;
                 }
                 panel.cmd = name.to_string();
+            }
+            if host_hwnd != 0 {
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CMD, name);
             }
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -1226,6 +1374,13 @@ unsafe extern "system" fn panel_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_ENABLE_DISMISS {
+                let _ = KillTimer(hwnd, TIMER_ENABLE_DISMISS);
+                if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                    panel.can_dismiss = true;
+                }
+                return LRESULT(0);
+            }
             let poll_mics = {
                 let mut guard = PANEL_STATE.lock().unwrap();
                 if let Some(panel) = guard.as_mut() {
@@ -1242,6 +1397,28 @@ unsafe extern "system" fn panel_proc(
             sync_panel_model(hwnd, true);
             LRESULT(0)
         }
+        WM_COPYDATA => {
+            if let Some((tag, payload)) = decode_copydata(lparam) {
+                if tag == IPC_HOST_SNAPSHOT {
+                    if let Some(snap) = HostSnapshot::from_json(&payload) {
+                        if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
+                            panel.snapshot = snap;
+                        }
+                        sync_panel_model(hwnd, false);
+                    }
+                }
+            }
+            LRESULT(1)
+        }
+        WM_RAISE => {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            LRESULT(1)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_ENABLE_DISMISS => {
             if let Some(panel) = PANEL_STATE.lock().unwrap().as_mut() {
                 panel.can_dismiss = true;
@@ -1250,40 +1427,65 @@ unsafe extern "system" fn panel_proc(
         }
         WM_CLICKED_OUTSIDE => {
             if panel_can_dismiss() {
-                crate::win::tray::ignore_tray_clicks();
+                let host_hwnd = PANEL_STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.host_hwnd)
+                    .unwrap_or(0);
+                if host_hwnd != 0 {
+                    let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CLOSING, "");
+                } else {
+                    crate::win::tray::ignore_tray_clicks();
+                }
                 close_panel();
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            let preview_only = PANEL_STATE
+            let (preview_only, host_hwnd) = PANEL_STATE
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|p| p.preview_only)
-                .unwrap_or(false);
+                .map(|p| (p.preview_only, p.host_hwnd))
+                .unwrap_or((false, 0));
             if !preview_only && (wparam.0 as u32 & 0xFFFF) == WA_INACTIVE && panel_can_dismiss() {
-                crate::win::tray::ignore_tray_clicks();
+                if host_hwnd != 0 {
+                    let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_PANEL_CLOSING, "");
+                } else {
+                    crate::win::tray::ignore_tray_clicks();
+                }
                 close_panel();
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            let host_hwnd = PANEL_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|p| p.host_hwnd)
+                .unwrap_or(0);
             let _ = KillTimer(hwnd, TIMER_PANEL_TICK);
+            let _ = KillTimer(hwnd, TIMER_ENABLE_DISMISS);
             remove_panel_hook();
             PANEL_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *PANEL_HWND.lock().unwrap() = 0;
-            let tray_class = wide(crate::tray_instance::WINDOW_CLASS);
-            if let Ok(tray) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                PCWSTR(tray_class.as_ptr()),
-                None,
-            ) {
-                let _ = PostMessageW(
-                    tray,
-                    windows::Win32::UI::WindowsAndMessaging::WM_NULL,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+            if host_hwnd != 0 {
+                PostQuitMessage(0);
+            } else {
+                let tray_class = wide(crate::tray_instance::WINDOW_CLASS);
+                if let Ok(tray) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    PCWSTR(tray_class.as_ptr()),
+                    None,
+                ) {
+                    let _ = PostMessageW(
+                        tray,
+                        windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -1417,6 +1619,7 @@ unsafe extern "system" fn panel_mouse_hook(code: i32, wparam: WPARAM, lparam: LP
 
 struct RecState {
     owner: Option<Arc<Mutex<TrayHandle>>>,
+    host_hwnd: isize,
     rows: Vec<RecordingRow>,
     status: String,
     summary: String,
@@ -2321,6 +2524,7 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
     let (work, dpi) = monitor_at(cx, cy);
     let mut state = RecState {
         owner: Some(owner),
+        host_hwnd: 0,
         rows: Vec::new(),
         status: String::new(),
         summary: String::new(),
@@ -2555,6 +2759,38 @@ unsafe extern "system" fn recordings_proc(
             paint_recordings_surface();
             LRESULT(0)
         }
+        WM_RECORDINGS => {
+            let owner = REC_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.owner.clone());
+            if let Some(owner) = owner {
+                owner.lock().unwrap().handle_recordings_msg(wparam.0 == 1);
+            }
+            if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                reload_recordings(state);
+            }
+            paint_recordings_surface();
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            if let Some((tag, payload)) = decode_copydata(lparam) {
+                if tag == IPC_HOST_SNAPSHOT {
+                    if let Some(snap) = HostSnapshot::from_json(&payload) {
+                        let bridging = snap.state != "idle";
+                        if let Some(state) = REC_STATE.lock().unwrap().as_mut() {
+                            if let Some(owner) = state.owner.as_ref() {
+                                owner.lock().unwrap().set_bridging(bridging);
+                            }
+                            reload_recordings(state);
+                        }
+                        paint_recordings_surface();
+                    }
+                }
+            }
+            LRESULT(1)
+        }
         WM_MOUSEMOVE => {
             let mut changed = false;
             let mut start_track = false;
@@ -2755,9 +2991,23 @@ unsafe extern "system" fn recordings_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let (host_hwnd, owner) = REC_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| (s.host_hwnd, s.owner.clone()))
+                .unwrap_or((0, None));
             REC_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *REC_HWND.lock().unwrap() = 0;
             REC_STATE.lock().unwrap().take();
+            if host_hwnd != 0 {
+                if let Some(owner) = owner {
+                    owner.lock().unwrap().wait_preview_exit();
+                }
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_REC_CLOSED, "");
+                clear_app_icon_cache();
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2791,6 +3041,7 @@ pub fn notify_recordings_changed() {
 // ============================================================================
 
 struct ToastState {
+    host_hwnd: isize,
     notice: Notice,
     dpi: u32,
     width: i32,
@@ -2907,6 +3158,7 @@ pub fn show_toast(notice: &Notice, anchor: Option<RECT>) {
     let radius = s(TOAST_RADIUS_DIP);
 
     TOAST_STATE.lock().unwrap().replace(ToastState {
+        host_hwnd: 0,
         notice: notice.clone(),
         dpi,
         width,
@@ -2994,15 +3246,25 @@ unsafe extern "system" fn toast_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP | WM_RBUTTONUP => {
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_CLOSE => {
             hide_toast();
             LRESULT(0)
         }
         WM_DESTROY => {
+            let host_hwnd = TOAST_STATE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|t| t.host_hwnd)
+                .unwrap_or(0);
             let _ = KillTimer(hwnd, TIMER_TOAST_LIFE);
             TOAST_SURFACE.with(|slot| *slot.borrow_mut() = None);
             *TOAST_HWND.lock().unwrap() = 0;
             TOAST_STATE.lock().unwrap().take();
+            if host_hwnd != 0 {
+                let _ = send_ipc(HWND(host_hwnd as *mut _), IPC_TOAST_CLOSED, "");
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3071,6 +3333,9 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
         let y = work.top + scale_i(110.0, dpi);
         PANEL_STATE.lock().unwrap().replace(PanelState {
             owner: None,
+            host_hwnd: 0,
+            snapshot: HostSnapshot::default(),
+            system_mic: String::new(),
             model,
             layout: layout.clone(),
             cmd: String::new(),
@@ -3188,6 +3453,7 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
         };
         let state = RecState {
             owner: None,
+            host_hwnd: 0,
             rows,
             status: String::new(),
             summary,
@@ -3285,6 +3551,353 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
             if IsWindow(h).as_bool() {
                 let _ = DestroyWindow(h);
             }
+        }
+    }
+    0
+}
+
+
+// ============================================================================
+// On-Demand Child Process Entrypoints (--ui-panel, --ui-recordings, --ui-toast)
+// ============================================================================
+
+pub fn run_ui_panel(host_hwnd: isize, icon: Option<RECT>) -> i32 {
+    enable_dpi_awareness();
+    let snapshot = std::env::var(ENV_HOST_STATE)
+        .ok()
+        .and_then(|s| HostSnapshot::from_json(&s))
+        .unwrap_or_default();
+    let mut system_mic = snapshot.system_mic.clone();
+    let empty_prev = PanelModel {
+        state: snapshot.state.clone(),
+        notice: snapshot.notice.clone(),
+        elapsed: String::new(),
+        mic: String::new(),
+        mic_options: None,
+        default_mic: String::new(),
+        auto_clean: snapshot.auto_clean,
+    };
+    let model = build_child_panel_model(&snapshot, &empty_prev, &mut system_mic, host_hwnd, true);
+
+    register(PANEL_CLASS, Some(panel_proc));
+    let (cx, cy) = anchor_center(icon);
+    let (work, dpi) = monitor_at(cx, cy);
+    let layout = compute_panel_layout(&model, dpi);
+    let margin = scale_i(12.0, dpi);
+    let x = (cx - layout.width / 2).clamp(work.left + margin, work.right - layout.width - margin);
+    let grow_up = cy >= (work.top + work.bottom) / 2;
+    let (edge, y) = if grow_up {
+        let e = icon.map(|r| r.top).unwrap_or(cy).min(work.bottom) - margin;
+        (e, (e - layout.height).max(work.top + margin))
+    } else {
+        let e = icon.map(|r| r.bottom).unwrap_or(cy).max(work.top) + margin;
+        (e, e)
+    };
+
+    PANEL_STATE.lock().unwrap().replace(PanelState {
+        owner: None,
+        host_hwnd,
+        snapshot,
+        system_mic,
+        model,
+        layout: layout.clone(),
+        cmd: String::new(),
+        can_dismiss: false,
+        preview_only: false,
+        anchor: icon,
+        x,
+        edge,
+        grow_up,
+        hover: -1,
+        pressed: -1,
+        tracking_leave: false,
+        tick_count: 0,
+    });
+
+    let pad = layout.shadow_pad;
+    let class_name = wide(PANEL_CLASS);
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class_name.as_ptr()),
+            w!("录音豆麦克风"),
+            WS_POPUP,
+            x - pad,
+            y - pad,
+            layout.width + pad * 2,
+            layout.height + pad * 2,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return 2;
+        }
+        *PANEL_HWND.lock().unwrap() = hwnd.0 as isize;
+        if let Ok(surf) =
+            GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+        {
+            let report = surf.report();
+            log_line(&format!(
+                "panel composition glass live={} radius={:.1} dpi={}",
+                report.live_backdrop, report.corner_radius, dpi
+            ));
+            PANEL_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
+        }
+        paint_panel_surface();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        install_panel_hook();
+        let _ = SetTimer(hwnd, TIMER_PANEL_TICK, 500, None);
+        // Short 120ms focus-handoff grace avoids spurious WA_INACTIVE on child spawn / second-launch.
+        let _ = SetTimer(hwnd, TIMER_ENABLE_DISMISS, 120, None);
+        if host_hwnd != 0 {
+            let _ = send_ipc(
+                HWND(host_hwnd as *mut _),
+                IPC_PANEL_READY,
+                &(hwnd.0 as isize).to_string(),
+            );
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        remove_panel_hook();
+        PANEL_SURFACE.with(|slot| *slot.borrow_mut() = None);
+        *PANEL_HWND.lock().unwrap() = 0;
+        PANEL_STATE.lock().unwrap().take();
+    }
+    0
+}
+
+pub fn run_ui_recordings(host_hwnd: isize) -> i32 {
+    enable_dpi_awareness();
+    let snapshot = std::env::var(ENV_HOST_STATE)
+        .ok()
+        .and_then(|s| HostSnapshot::from_json(&s))
+        .unwrap_or_default();
+    let bridging = snapshot.state != "idle";
+    let owner = TrayHandle::new_for_recordings(host_hwnd, bridging);
+
+    let (icon_big, icon_small) = app_icons();
+    register_with_icons(
+        "KunSoundcoreWorkMicRecordings",
+        Some(recordings_proc),
+        icon_big,
+        icon_small,
+    );
+    let (cx, cy) = anchor_center(None);
+    let (work, dpi) = monitor_at(cx, cy);
+    let mut state = RecState {
+        owner: Some(owner.clone()),
+        host_hwnd,
+        rows: Vec::new(),
+        status: String::new(),
+        summary: String::new(),
+        checked: HashSet::new(),
+        bridging,
+        busy: false,
+        listed: false,
+        preview: None,
+        scroll: 0,
+        dpi,
+        hover_item: -1,
+        pressed_item: -1,
+        hover_row: -1,
+        hover_play: -1,
+        down_row_zone: "none",
+        down_row_index: -1,
+        tracking_leave: false,
+    };
+    reload_recordings(&mut state);
+    let layout = compute_rec_layout(&state);
+    REC_STATE.lock().unwrap().replace(state);
+
+    let pad = layout.shadow_pad;
+    let x = ((work.left + work.right - layout.width) / 2).max(work.left);
+    let y = ((work.top + work.bottom - layout.height) / 2).max(work.top);
+    let rec_class = wide("KunSoundcoreWorkMicRecordings");
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(rec_class.as_ptr()),
+            w!("整理录音 · 录音豆麦克风"),
+            WS_POPUP | WS_MINIMIZEBOX,
+            x - pad,
+            y - pad,
+            layout.width + pad * 2,
+            layout.height + pad * 2,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return 2;
+        }
+        owner.lock().unwrap().set_rec_hwnd(hwnd.0 as isize);
+        if let Some(st) = REC_STATE.lock().unwrap().as_mut() {
+            st.dpi = window_dpi(hwnd);
+        }
+        if !icon_big.0.is_null() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(icon_big.0 as isize),
+            );
+        }
+        if !icon_small.0.is_null() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(icon_small.0 as isize),
+            );
+        }
+        if let Ok(surf) =
+            GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
+        {
+            let report = surf.report();
+            log_line(&format!(
+                "recordings composition glass live={} radius={:.1} dpi={}",
+                report.live_backdrop, report.corner_radius, dpi
+            ));
+            REC_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
+        }
+        *REC_HWND.lock().unwrap() = hwnd.0 as isize;
+        paint_recordings_surface();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if host_hwnd != 0 {
+            let _ = send_ipc(
+                HWND(host_hwnd as *mut _),
+                IPC_REC_READY,
+                &(hwnd.0 as isize).to_string(),
+            );
+        }
+        if !bridging {
+            owner.lock().unwrap().refresh_recordings();
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    0
+}
+
+pub fn run_ui_toast(host_hwnd: isize, anchor: Option<RECT>) -> i32 {
+    enable_dpi_awareness();
+    let Some(notice) = std::env::var(ENV_TOAST_JSON)
+        .ok()
+        .and_then(|s| notice_from_json(&s))
+    else {
+        return 0;
+    };
+    if !notice.toast || notice.title.is_empty() {
+        return 0;
+    }
+    register("KunSoundcoreWorkMicTrayToast", Some(toast_proc));
+    let (cx, cy) = anchor_center(anchor);
+    let (work, dpi) = monitor_at(cx, cy);
+    let s = |v: f32| scale(v, dpi);
+    let pad = s(11.0);
+    let badge = s(22.0);
+    let text_x = pad + badge + s(9.0);
+    let width = scale_i(258.0, dpi);
+    let max_text_w = (width as f32 - text_x - pad).max(s(110.0));
+    let body_lines = if notice.body.is_empty() {
+        Vec::new()
+    } else {
+        wrap_text_px(&notice.body, s(10.0), false, max_text_w)
+    };
+    let title_h = s(15.0);
+    let body_h = body_lines.len() as f32 * s(14.0);
+    let text_h = title_h + if body_h > 0.0 { s(2.0) + body_h } else { 0.0 };
+    let height = (pad * 2.0 + text_h.max(badge)).ceil() as i32;
+    let margin = scale_i(10.0, dpi);
+    let shadow_pad = scale_i(16.0, dpi);
+    let radius = s(TOAST_RADIUS_DIP);
+
+    TOAST_STATE.lock().unwrap().replace(ToastState {
+        host_hwnd,
+        notice: notice.clone(),
+        dpi,
+        width,
+        height,
+        shadow_pad,
+        body_lines,
+    });
+
+    let tx = work.right - width - margin;
+    let ty = work.bottom - height - margin;
+    let toast_class = wide("KunSoundcoreWorkMicTrayToast");
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(toast_class.as_ptr()),
+            w!("录音豆麦克风"),
+            WS_POPUP,
+            tx - shadow_pad,
+            ty - shadow_pad,
+            width + shadow_pad * 2,
+            height + shadow_pad * 2,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return 2;
+        }
+        *TOAST_HWND.lock().unwrap() = hwnd.0 as isize;
+        if let Ok(surf) = GlassSurface::attach(hwnd, tx, ty, width, height, shadow_pad, radius) {
+            TOAST_SURFACE.with(|slot| *slot.borrow_mut() = Some(surf));
+        }
+        paint_toast_surface();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+        let _ = SetTimer(hwnd, TIMER_TOAST_LIFE, toast_life_ms(&notice), None);
+        if host_hwnd != 0 {
+            let _ = send_ipc(
+                HWND(host_hwnd as *mut _),
+                IPC_TOAST_READY,
+                &(hwnd.0 as isize).to_string(),
+            );
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
     0

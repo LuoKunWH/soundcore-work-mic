@@ -12,6 +12,7 @@ pub mod preview;
 pub mod protocol;
 pub mod recording_store;
 pub mod recordings_select;
+#[cfg(feature = "offline-render")]
 pub mod render;
 pub mod selftest;
 pub mod session;

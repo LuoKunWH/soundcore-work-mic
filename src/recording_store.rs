@@ -68,11 +68,17 @@ impl RecordingStore {
         let _ = fs::write(&self.path, data.to_string());
     }
 
+    pub fn reload(&self) {
+        self.load();
+    }
+
     pub fn enabled(&self) -> bool {
+        self.load();
         *self.auto_delete.lock().unwrap()
     }
 
     pub fn set_enabled(&self, value: bool) {
+        self.load();
         *self.auto_delete.lock().unwrap() = value;
         self.save();
     }

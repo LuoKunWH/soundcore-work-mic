@@ -241,3 +241,16 @@ fn preview_hint_wraps_by_sentence_without_gluing_sentences() {
     assert!(narrow[1].ends_with('，'));
     assert_eq!(narrow.last().map(String::as_str), Some("从当前扬声器或耳机播放，不存成文件。"));
 }
+
+#[test]
+fn format_start_matches_v034_without_chrono() {
+    use soundcore_work_mic::tray_model::format_start;
+    assert_eq!(format_start(1000, Some(1_766_700_000)), "时间未知");
+    let now = 1_766_714_400i64; // 2025-12-26
+    let same_day = format_start((now - 3600) as u32, Some(now));
+    assert!(same_day.starts_with("今天 "), "got {same_day}");
+    let same_year = format_start((now - 86_400 * 5) as u32, Some(now));
+    assert!(same_year.len() == 11 && same_year.contains('-'), "got {same_year}");
+    let prev_year = format_start((now - 86_400 * 400) as u32, Some(now));
+    assert!(prev_year.len() == 16 && prev_year.starts_with("2024-"), "got {prev_year}");
+}
