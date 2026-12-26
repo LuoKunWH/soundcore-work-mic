@@ -454,6 +454,7 @@ static PANEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static IGNORE_TRAY_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static ICON_CACHE: Mutex<[isize; 4]> = Mutex::new([0; 4]);
+static APP_ICON_CACHE: Mutex<[isize; 2]> = Mutex::new([0; 2]);
 
 pub fn run() -> i32 {
     crate::win::glass::enable_dpi_awareness();
@@ -747,6 +748,62 @@ fn clear_icon_cache() {
             *slot = 0;
         }
     }
+    let mut app_cache = APP_ICON_CACHE.lock().unwrap();
+    for slot in app_cache.iter_mut() {
+        if *slot != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(*slot as *mut _));
+            }
+            *slot = 0;
+        }
+    }
+}
+
+/// Load (big 32x32, small 16x16) application icons for the Recordings window taskbar button.
+pub fn app_icons() -> (HICON, HICON) {
+    let mut cache = APP_ICON_CACHE.lock().unwrap();
+    if cache[0] != 0 || cache[1] != 0 {
+        return (HICON(cache[0] as *mut _), HICON(cache[1] as *mut _));
+    }
+    let candidates = [
+        root().join("tray_icons").join("app.ico"),
+        root().join("tray_icons").join("tray-idle.ico"),
+    ];
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let path_w = wide(&path.to_string_lossy());
+        unsafe {
+            let big = LoadImageW(
+                None,
+                PCWSTR(path_w.as_ptr()),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_LOADFROMFILE,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+            let small = LoadImageW(
+                None,
+                PCWSTR(path_w.as_ptr()),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_LOADFROMFILE,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or(big);
+            if !big.is_invalid() {
+                cache[0] = big.0 as isize;
+                cache[1] = small.0 as isize;
+                return (big, small);
+            }
+        }
+    }
+    let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+    (fallback, fallback)
 }
 
 pub fn ignore_tray_clicks() {

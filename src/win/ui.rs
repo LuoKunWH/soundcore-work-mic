@@ -41,9 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
     WH_MOUSE_LL, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MINIMIZEBOX, WS_POPUP,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETICON, WM_TIMER,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, ICON_BIG, ICON_SMALL,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -898,9 +898,11 @@ fn screen_xy(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-fn register(
+fn register_with_icons(
     name: &str,
     proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    icon_sm: windows::Win32::UI::WindowsAndMessaging::HICON,
 ) {
     let class_name = wide(name);
     unsafe {
@@ -909,12 +911,21 @@ fn register(
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: proc,
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: icon,
+            hIconSm: icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or(HCURSOR::default()),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         let _ = RegisterClassExW(&class);
     }
+}
+
+fn register(
+    name: &str,
+    proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+) {
+    register_with_icons(name, proc, Default::default(), Default::default());
 }
 
 fn panel_item_at(layout: &PanelLayout, x: f32, y: f32) -> i32 {
@@ -1984,15 +1995,16 @@ fn draw_recordings_canvas(canvas: &mut D2dCanvas, state: &RecState, layout: &Rec
             TextAlign::Left,
         );
     } else {
-        let note = if state.status.is_empty() {
-            preview_hint().to_string()
-        } else {
+        let show_status = !state.status.is_empty() && !state.busy && state.status != state.summary;
+        let note = if show_status {
             state.status.clone()
-        };
-        let note_col = if state.status.is_empty() {
-            COL_TEXT_MUTED
         } else {
+            preview_hint().to_string()
+        };
+        let note_col = if show_status {
             COL_TEXT_SECONDARY
+        } else {
+            COL_TEXT_MUTED
         };
         let lines = wrap_text_px(&note, s(11.5), false, pb.w);
         let max_lines: Vec<String> = lines.into_iter().take(3).collect();
@@ -2282,7 +2294,13 @@ fn confirm_delete(hwnd: HWND, text: &str) -> bool {
 }
 
 pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
-    register("KunSoundcoreWorkMicRecordings", Some(recordings_proc));
+    let (icon_big, icon_small) = crate::win::tray::app_icons();
+    register_with_icons(
+        "KunSoundcoreWorkMicRecordings",
+        Some(recordings_proc),
+        icon_big,
+        icon_small,
+    );
     unsafe {
         let existing = *REC_HWND.lock().unwrap();
         if existing != 0 && IsWindow(HWND(existing as *mut _)).as_bool() {
@@ -2347,6 +2365,8 @@ pub fn show_recordings(owner: Arc<Mutex<TrayHandle>>) {
         if let Some(st) = REC_STATE.lock().unwrap().as_mut() {
             st.dpi = window_dpi(hwnd);
         }
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon_big.0 as isize));
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(icon_small.0 as isize));
         if let Ok(surf) =
             GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
         {
@@ -3090,7 +3110,13 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
     }
 
     if show_rec_win {
-        register("KunSoundcoreWorkMicRecordings", Some(recordings_proc));
+        let (icon_big, icon_small) = crate::win::tray::app_icons();
+        register_with_icons(
+            "KunSoundcoreWorkMicRecordings",
+            Some(recordings_proc),
+            icon_big,
+            icon_small,
+        );
         let rows = vec![
             RecordingRow {
                 file_id: 1_766_700_000,
@@ -3196,6 +3222,17 @@ pub fn run_preview_ui(mode: &str, duration_ms: u32) -> i32 {
                 None,
             )
             .unwrap_or_default();
+            if !icon_big.0.is_null() {
+                SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon_big.0 as isize));
+            }
+            if !icon_small.0.is_null() {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(icon_small.0 as isize),
+                );
+            }
             if let Ok(surf) =
                 GlassSurface::attach(hwnd, x, y, layout.width, layout.height, pad, layout.radius)
             {
