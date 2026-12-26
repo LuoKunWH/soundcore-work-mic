@@ -157,7 +157,7 @@ OPUS_LIB_DIR=/path/to/opus/lib cargo build --release --target x86_64-pc-windows-
 
 将编译生成的 `target/release/soundcore-work-mic.exe` 与仓库内的 `tray_icons` 文件夹放在同一目录即可运行。
 
-> 注：仓库仍保留早期历史 Python 版本源码、`scripts/install.ps1`、`启动录音豆麦克风.vbs` 与 `使用说明.txt` 供参考，当前正式主版本请直接使用 Rust 构建的 `soundcore-work-mic.exe`。
+> 注：早期 Python 历史版本源码仍保留在 Git 标签 [`v0.3.4`](https://github.com/LuoKunWH/soundcore-work-mic/tree/v0.3.4) 中，当前主分支为纯 Rust 实现。
 
 ---
 
